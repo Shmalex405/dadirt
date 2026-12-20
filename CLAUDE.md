@@ -245,6 +245,42 @@ Lumen/heavy features off in the sandbox map, budget Niagara particle counts.
   new wheel with every part on, so `DaDirt.WheelParts` must follow it. Run them with
   the `-DirtScript=` launch and read the numbers out of the log; a change that
   moves a measured number is not done until the doc that quotes it is updated.
+- **The bike is built part by part, from a real bike's manual.** The reference
+  machine is the 2027 Yamaha YZ250F (`docs/bike/Reference250.md`, numbers from
+  Yamaha's 2027 Owner's Service Manual with page citations; the PDF is
+  Yamaha's copyrighted document and stays out of the repo). Every part is
+  plain C++ with no Unreal headers under `Bike/<Area>/` (Common, Chassis,
+  Suspension, Wheel, Engine, Rider, Assembly), namespace `DaBike::<Area>`,
+  SI units; rules in `docs/bike/README.md`, one doc per area in `docs/bike/`.
+  Work in progress lives in `Source/BikeLab/Bike/` (no Unreal module, so the
+  game build never sees it) and moves to `Source/DaDirt/Bike/` (same relative
+  path; `DaDirt.Build.cs` puts the module folder on the include path for the
+  `"Bike/..."` includes) once it builds under UBT, checked with
+  `Build.bat ... -DisableAdaptiveUnity` so the real unity grouping is tested.
+  Every number is tagged `[manual]` `[measured]` `[catalogue]` `[derived]` or
+  `[typical, confirm]`; a calibrated number is a physical quantity inside a
+  sourced range, and a bench that misses its published target FAILS, it is
+  never widened to pass.
+- **Bike benches are the bike's unit tests.** `DABIKE_BENCH` in each part's
+  .cpp prints its dyno sheet and checks it against the real bike.
+  `python Tools/BikeBench/bench.py [--only <Area> ...] <bench|all|list>`
+  builds and runs them outside Unreal in seconds (as strict as UBT: /W4,
+  shadowing and double-to-float are errors, Unreal's macro names trapped);
+  `DaDirt.Bench <name>` runs the same ones in the game, and
+  `Tools/BikeBenches.txt` runs them in a `-DirtScript` run. Outside and inside
+  must agree digit for digit.
+- **The bike integrates with RK4 at 960 Hz** (16 substeps per dirt step) in one
+  Featherstone multibody for bike and rider (`Bike/Rider/RiderMultibody.h`).
+  Semi-implicit Euler invents momentum once bodies spin, so: force functions
+  are pure (RK4 calls them four times at throwaway states); degrees of freedom
+  (crank, wheel spin, travel, tyre slip states) are integrated by the
+  multibody, never kept inside a part; slow state (heat, gas, stick/slip, ECU)
+  advances once per substep from stage-weighted averages; anything that
+  leaves the bike (strokes, roost) is emitted once per substep from those
+  averages; and every force pair acts at the same world point on both bodies.
+  The tyre on the dirt is `DirtContact` (`Dirt/DirtContactTypes.h`, pure
+  `Evaluate` + once-per-substep `Commit`), shared by the test wheel and the
+  bike: one contact, never two.
 - **Career mode is data, an engine and a menu** (`docs/CareerMode.md`). Every
   real rider, team, brand, venue, rule and price lives in a season pack
   (`Data/Career/Packs/<id>/`, format `docs/career/DataPacks.md`) with a source

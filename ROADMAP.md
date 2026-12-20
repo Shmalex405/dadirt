@@ -313,10 +313,35 @@ cannot read structured buffers and Niagara cannot be authored from text):
 believable angle; the wheel roosts, ruts in, and packs a racing line; nothing in
 the box gains or loses dirt out of nowhere.
 
-## Phase 2 — Bike & rider *(later)*
+## Phase 2 — Bike & rider *(started 2026-12-20)*
 
-Two-wheeled physics on top of the proven dirt: suspension, tire model reusing the
-Phase 1 wheel work, rider lean, whips/scrubs eventually.
+Two-wheeled physics on top of the proven dirt, built part by part from a real
+bike: the **2027 Yamaha YZ250F** (Alex: "start with a 250CC first", 2027 specs
+from the manuals). Numbers from Yamaha's 2027 Owner's Service Manual, page-cited
+in `docs/bike/Reference250.md`; physics plan `docs/BikeEngineering.md`; rules
+and layout `docs/bike/README.md`.
+
+- [x] **Chassis** (`docs/bike/Chassis.md`): geometry, the rear linkage solved
+      from pivots measured off the launch photo (295 mm travel, rising rate
+      2.74 → 1.36), sag (88.7 mm race sag for an 80 kg rider at the manual's
+      spring and preload; Yamaha 90–100), anti-squat, mass, touch points
+- [x] **Suspension** (`docs/bike/Suspension.md`): KYB fork and shock from their
+      internals: coil springs, trapped air, shim stacks by plate theory, bleeds,
+      clickers, nitrogen, cavitation, oil heat. The valving is designed, not
+      published: `[typical, confirm]` until a stock stack list or dyno sheet turns up
+- [x] **Wheels and brakes** (`docs/bike/Wheel.md`): 36 prestressed spokes as a 3D
+      frame, tyre carcass and crown, hydraulic brakes with disc heat and fade
+- [x] **Rider** (`docs/bike/Rider.md`, the rider session): 16 segments, muscles,
+      compliant contacts, and the shared Featherstone multibody (RK4, 960 Hz)
+- [ ] **Engine and drivetrain** (`docs/bike/Engine.md`): crank-angle cycle model,
+      clutch, gearbox, chain. Mid-range matches the dyno; the top end does not
+      yet (33 hp at 10,000 against 39.5 at 12,800): being fixed with real valve
+      and cam data and pipe gas dynamics before it moves into the game
+- [ ] **Assembly**: the parts as one multibody (frame, steering, fork, swingarm,
+      wheels, crank, rider) on a flat test fixture, then on the dirt through the
+      shared `DirtContact` (Evaluate + Commit), then an `ADirtBike` you can watch
+      ride in a test script
+- [ ] The 3D bike drawn from the same specs (BikeEngineering.md B6)
 
 ## Phase 3 — Track & riding loop *(later)*
 
