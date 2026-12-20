@@ -163,9 +163,11 @@ void MainParcelSpawnCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const float3 Origin = DirtSpawnA[K].xyz;
 	float TotalVolume = DirtSpawnA[K].w;
 	const int Link = (int)DirtSpawnE[K].x;
-	if (Link >= 0 && Link < DIRT_MAX_STROKES_PER_STEP)
+	if (Link >= 0 && Link < DIRT_SHORTFALL_SLOTS)
 	{
-		// The scoop this throw came from found less than it asked for.
+		// The scoop this throw came from found less than it asked for. (Or the
+		// tyre these clods leave held less: a tyre draw's slot follows the
+		// strokes', DirtTyreMud.usf.)
 		TotalVolume = max(TotalVolume - (float)DirtScoopShortfall[Link] / DIRT_DEPOSIT_SCALE, 0.0f);
 	}
 	const float Volume = TotalVolume / (float)Count;
@@ -425,12 +427,21 @@ void MainParcelFlushCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	const int2 OldCell = ParcelCell(P.xy);
-	const int2 NewCell = OldCell - DirtShiftTexels;
+	// The origin bound to this pass is the slid window: the game thread moved
+	// it before building the frame, so the texel a position maps to is the one
+	// it will have AFTER the slide, while the textures this pass writes are
+	// still the old window, one shift away. ParcelCell clamps to the window,
+	// which is right for a parcel in flight and wrong here: it made every
+	// parcel over leaving ground look as if it sat on the window edge, so the
+	// pass landed it at that edge, up to a tile from where it fell (a throw
+	// over a leaving tile came down in the tile next door, docs/SoilPhysics.md
+	// 9p). Judge by the unclamped texel, and land it where it really is.
+	const int2 NewCell = int2(floor(ParcelToTexel(P.xy)));
 	if (DirtInBounds(NewCell))
 	{
 		return;                       // still inside after the slide
 	}
+	const int2 OldCell = clamp(NewCell + DirtShiftTexels, int2(0, 0), DirtResolution - 1);
 
 	// Land it where it is, in the ground that is about to be read back and cached.
 	if (DirtIsDust == 0)

@@ -93,6 +93,10 @@ Lumen/heavy features off in the sandbox map, budget Niagara particle counts.
   `Source/DaDirt/Dirt/`. A second tiny module, `DaDirtShaders`, exists only to
   map `Shaders/` to the virtual path `/DaDirt` at `PostConfigInit` — global
   shaders in a game module are not registered early enough otherwise.
+- File-local helpers (anonymous namespaces, statics) need names unique across
+  the whole module: a unity build merges several .cpp files into one unit, and
+  which ones go together changes whenever a file is added (two `TanDeg`s, in
+  DirtTestbed and DirtTrack, broke the build the day the bike's files arrived).
 - Compute shaders live in `Shaders/Private/`. Shader parameters bind **by name**,
   so every `SHADER_PARAMETER` entry in `DirtSimulation.cpp` needs a matching
   global declaration in the `.usf`/`.ush`, and vice versa.
@@ -112,10 +116,15 @@ Lumen/heavy features off in the sandbox map, budget Niagara particle counts.
   Nothing reads a soil number from Settings any more: the C++ functions take a
   `const FDirtSoil&` (the cell's, `SoilAtTexel` / `SoilAtWorld`), and a new
   property goes into the struct, the rows and the docs table, never a global.
+  A property only the CPU reads (the Atterberg limits and clay fraction the
+  tyre's mud uses) stays out of the rows until a shader needs it.
   Wet, mud and dust are moisture states of a soil, not soils.
-- **The pond texture is four channels**: x ponded water cm, y solid cm of dirt
-  suspended in it, z the SKIN's bulk thickness cm, w the base's compaction and
-  moisture packed into one float (`DirtPackBase` / `DirtUnpackBase`, mirrored).
+- **The pond texture is four channels**: x ponded water cm, y the dirt
+  suspended in it as an INTEGER count of 2^-24 cm kept as raw bits
+  (`DirtSedEncode` / `DirtSedDecode`, mirrored; never do float arithmetic on
+  it, and never write it as a float), z the SKIN's bulk thickness cm, w the
+  base's compaction and moisture packed into one float (`DirtPackBase` /
+  `DirtUnpackBase`, mirrored).
   Every cell is a skin over a base (docs/SoilPhysics.md 5c): the state texture's
   compaction and moisture are the skin's, and a zero skin means one layer with
   the base kept equal to the surface (`DirtSkinSettle`). Deposits join the skin
@@ -124,7 +133,13 @@ Lumen/heavy features off in the sandbox map, budget Niagara particle counts.
   skin channels by hand. Every pass that touches the state now reads and writes
   the pond texture too, and flips it. The audit counts the y channel as "in the
   run-off", bulk and pore water through the skin, and the total must still book
-  to the baseline.
+  to the baseline. The water pass also keeps a per-cell ledger of its own
+  conservation error (`DirtLeakOut`, summed by `DaDirt.Audit` as "water pass
+  ledger"): in-cell and transport must both read 0.00 cm3. A hand-off between
+  the 40 cm float layer and anything small must be COMPENSATED (move the layer
+  to the float it can hold, give the other side exactly `R0 - R1`) and marked
+  `precise`, or the shader compiler folds the compensation away
+  (docs/SoilPhysics.md 9p).
 - **The layer channel stores SOLID centimetres**, not bulk thickness. Bulk height
   comes from porosity via `DirtBulkCm` (a packed skin over natural ground), so
   packing lowers the surface and loosening raises it without moving any grains.
@@ -152,6 +167,18 @@ Lumen/heavy features off in the sandbox map, budget Niagara particle counts.
   makes is as wide as the contact (`ContactWidthM`). Change a tyre by changing a
   real property or adding a `DaDirt.Tyre` preset with its source, never by
   tuning the contact.
+- **Mud on the tyre is dirt in a ledger.** `DirtMud.h` is plain C++ with no
+  Unreal types (the bike's engine-free wheel calls it too): it says how much
+  the tread picks up (where the soil is weaker than its grip on the rubber, by
+  the liquidity index), holds (min of adhesion and the mud's own strength,
+  against omega^2 r + g) and flings. The dirt only moves through
+  `ADirtBox::PickUpOntoTyre` (a scoop and a credit) and `FlingFromTyre` (a draw
+  and the parcels it feeds), into a GPU ledger (`DirtTyreMud.usf`, an integer
+  count per tyre slot) that the audit counts "on the tyres". The wheel's own
+  `FDirtMudOnTyre` is an estimate that drives the physics (mass, inertia, knob
+  height), never the books; a wheel that goes away sheds through a draw first.
+  The knobs fill from the ground just ahead of the patch, before this pass
+  packs it. `Tools/DirtboxMud.txt` is the test (docs/SoilPhysics.md 6c, 9q).
 - **The wheel's marks all come from its loads.** A rolling pass packs at its
   load (static plus what the ground takes from it each substep, capped at
   `MaxDynamicLoadG`); a landing packs, craters and splashes from the peak force
@@ -183,6 +210,15 @@ Lumen/heavy features off in the sandbox map, budget Niagara particle counts.
   sources, height windows) must be offset or invalidated on a slide; anything
   in box centimetres (parcels, the wheel) needs nothing. The far mesh draws the
   rest of the box from the cache. `Tools/DirtboxPersist.txt` is the test.
+  The region size is a number in centimetres and must stay one: a size that
+  goes through float metres and back (51.2 m) is 5119.9995 cm, a different
+  texel area, and every cubic metre in the window then audits at a different
+  scale (docs/SoilPhysics.md 9p). `SetSimRegion` keeps the size it has when
+  the new one is within a hair; never derive a size from `RegionSizeCm() *
+  0.01f`. Leak-hunting tools: `DaDirt.TileCheck` (every window tile against a
+  fresh build and, with `DaDirt.KeepPristine 1` set before the tiles exist,
+  against its first build, cell by cell), `DaDirt.Probe` (a cell's raw bits),
+  and the water pass ledger in the audit.
 - Alex works on a Mac; the project only builds on the Windows machine. Code
   written on the Mac has never seen a compiler, so hand it over with that said
   plainly and expect a first-compile fixing pass.
@@ -202,9 +238,23 @@ Lumen/heavy features off in the sandbox map, budget Niagara particle counts.
   and is allowed to leave (drain, dry) because it is not dirt.
 - Scripted tests are the unit tests: one `Tools/Dirtbox*.txt` per system
   (Solid, Water, Terra, Parcels, Soil, Wheel, Sandcastle, Perf, Leak, Persist,
-  Plough, Hills, WaterGrip, Soils, Erosion, Impact, Corner, Crust). Anything that touches the wheel or soil strength runs
+  Plough, Hills, WaterGrip, Soils, Erosion, Impact, Corner, Crust, TrackSlide,
+  Mud). Anything that touches the wheel or soil strength runs
   `DirtboxHills.txt` too: the pad only exercises ruts, and every contact bug so
   far showed up on the dome, the jump faces or the berm. `DaDirt.Wheel` makes a
   new wheel with every part on, so `DaDirt.WheelParts` must follow it. Run them with
   the `-DirtScript=` launch and read the numbers out of the log; a change that
   moves a measured number is not done until the doc that quotes it is updated.
+- **Career mode is data, an engine and a menu** (`docs/CareerMode.md`). Every
+  real rider, team, brand, venue, rule and price lives in a season pack
+  (`Data/Career/Packs/<id>/`, format `docs/career/DataPacks.md`) with a source
+  on every record; the code never names a real thing, so a cleared or made-up
+  pack can replace the `us-2027` reference pack (not cleared to ship). Never
+  put real amateur riders in a pack: amateurs are children, fields are
+  generated. The engine (`Source/CareerLab/Career/`) is plain C++ outside the
+  Unreal modules, like BikeLab, built and tested by
+  `python Tools/CareerBench/career.py selftest`; the menu (`UI/Menu/`) only
+  draws the engine's `view` and sends commands (`serve.py` hosts it in a
+  browser until the game's web-browser widget does). Every race is simulated
+  until the bike can be ridden (the stand-in); its model numbers are tagged
+  `[typical, confirm]` like the bike's.

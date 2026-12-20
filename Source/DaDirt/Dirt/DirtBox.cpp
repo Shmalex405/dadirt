@@ -218,6 +218,17 @@ void ADirtBox::CreateResources()
 	DisplayRT = MakeRT(TEXT("DirtDisplay"), RTF_RGBA32f);
 	NormalRT = MakeRT(TEXT("DirtNormal"), RTF_RGBA16f);
 	DebugRT = MakeRT(TEXT("DirtDebug"), RTF_RGBA16f);
+	LeakRT = MakeRT(TEXT("DirtLeak"), RTF_RGBA32f);
+
+	// The tyres' mud ledger: a texel per tyre, an integer count in raw bits.
+	TyreMudRT = NewObject<UTextureRenderTarget2D>(this, TEXT("DirtTyreMud"));
+	TyreMudRT->RenderTargetFormat = RTF_RGBA32f;
+	TyreMudRT->ClearColor = FLinearColor::Transparent;
+	TyreMudRT->bAutoGenerateMips = false;
+	TyreMudRT->bCanCreateUAV = true;
+	TyreMudRT->Filter = TF_Nearest;
+	TyreMudRT->InitAutoFormat(DirtSim::MaxTyres, 1);
+	TyreMudRT->UpdateResourceImmediate(true);
 
 	// Parcel state. Same 32-bit floats: a parcel position quantised to 16 bits
 	// would jitter by centimetres a hundred metres from the origin.
@@ -774,8 +785,14 @@ void ADirtBox::BuildTile(FIntPoint Tile, TArray<float>& OutBedrock, TArray<FLine
 		Entry = MakeShared<FDirtTile>();
 		Entry->PristineM3 = SumSolidCm * Settings.TexelAreaCm2() / 1000000.0;
 		BaselineVolumeM3 += Entry->PristineM3;
+		if (bKeepPristine)
+		{
+			Entry->PristineState = OutState;
+		}
 	}
 }
+
+bool ADirtBox::bKeepPristine = false;
 
 void ADirtBox::SetFollowWheel(bool bFollow)
 {
@@ -1791,7 +1808,7 @@ void ADirtBox::UpdateHeightWindows()
 
 void ADirtBox::StepSimulation(bool bForceReinit)
 {
-	if (!StateA || !StateB || !PondA || !PondB || !DisplayRT || !NormalRT || !DebugRT || !BaseHeightTex || !InitialStateTex)
+	if (!StateA || !StateB || !PondA || !PondB || !DisplayRT || !NormalRT || !DebugRT || !LeakRT || !BaseHeightTex || !InitialStateTex)
 	{
 		return;
 	}
@@ -1810,9 +1827,11 @@ void ADirtBox::StepSimulation(bool bForceReinit)
 	FTextureRenderTargetResource* DisplayRes = DisplayRT->GameThread_GetRenderTargetResource();
 	FTextureRenderTargetResource* NormalRes = NormalRT->GameThread_GetRenderTargetResource();
 	FTextureRenderTargetResource* DebugRes = DebugRT->GameThread_GetRenderTargetResource();
+	FTextureRenderTargetResource* LeakRes = LeakRT->GameThread_GetRenderTargetResource();
+	FTextureRenderTargetResource* TyreMudRes = TyreMudRT ? TyreMudRT->GameThread_GetRenderTargetResource() : nullptr;
 
 	if (!BaseHeightRes || !SoilRes || !InitialStateRes || !InitialPondRes || !StateARes || !StateBRes || !PondARes || !PondBRes
-		|| !DisplayRes || !NormalRes || !DebugRes)
+		|| !DisplayRes || !NormalRes || !DebugRes || !LeakRes)
 	{
 		return;
 	}
@@ -1914,9 +1933,23 @@ void ADirtBox::StepSimulation(bool bForceReinit)
 		Frame.WaterSources = MoveTemp(PendingWater);
 		PendingWater.Reset();
 	}
+	// A draw only goes with the clods it feeds: without a parcel pool those were
+	// dropped above, so the draw is too and the mud stays on the tyre. Credits
+	// always go: their scoops do.
+	if (TyreMudRes)
+	{
+		for (const FDirtTyreOp& Op : PendingTyreOps)
+		{
+			if (Op.Kind == DirtSim::TyreCredit || bPoolReady)
+			{
+				Frame.TyreOps.Add(Op);
+			}
+		}
+	}
+	PendingTyreOps.Reset();
 
 	ENQUEUE_RENDER_COMMAND(DirtSimStep)(
-		[Frame, BaseHeightRes, SoilRes, InitialStateRes, InitialPondRes, StateARes, StateBRes, PondARes, PondBRes, DisplayRes, NormalRes, DebugRes,
+		[Frame, BaseHeightRes, SoilRes, InitialStateRes, InitialPondRes, StateARes, StateBRes, PondARes, PondBRes, DisplayRes, NormalRes, DebugRes, LeakRes, TyreMudRes,
 		 ParcelPosRes, ParcelVelRes, ParcelPropRes, ParcelRes, DustPosRes, DustVelRes, DustPropRes, DustRes]
 		(FRHICommandListImmediate& RHICmdList) mutable
 		{
@@ -1931,6 +1964,8 @@ void ADirtBox::StepSimulation(bool bForceReinit)
 			Frame.Display = DisplayRes->GetRenderTargetTexture();
 			Frame.NormalOut = NormalRes->GetRenderTargetTexture();
 			Frame.DebugOut = DebugRes->GetRenderTargetTexture();
+			Frame.LeakOut = LeakRes->GetRenderTargetTexture();
+			Frame.TyreMud = TyreMudRes ? TyreMudRes->GetRenderTargetTexture() : nullptr;
 			if (ParcelRes && ParcelPosRes && ParcelVelRes && ParcelPropRes)
 			{
 				Frame.ParcelPos = ParcelPosRes->GetRenderTargetTexture();
@@ -2195,7 +2230,7 @@ float ADirtBox::ChooseParcelDiameterCm(float Moisture, float Compaction) const
 }
 
 void ADirtBox::SpawnParcels(FVector WorldPosCm, FVector VelocityCmS, float SpreadDeg, float VolumeCm3,
-							float Moisture, float Compaction, int32 ScoopStrokeIndex)
+							float Moisture, float Compaction, int32 ScoopStrokeIndex, float DiameterCm)
 {
 	if (!bResourcesReady || VolumeCm3 <= 0.0f)
 	{
@@ -2217,7 +2252,11 @@ void ADirtBox::SpawnParcels(FVector WorldPosCm, FVector VelocityCmS, float Sprea
 	S.SpreadDeg = SpreadDeg;
 	S.Moisture = Moisture;
 	S.Compaction = Compaction;
-	S.DiameterCm = ChooseParcelDiameterCm(Moisture, Compaction);
+	// A caller that knows what it throws (a tyre's plug of mud) says how big;
+	// DaDirt.Parcel <cm> still overrides everything.
+	S.DiameterCm = (DiameterCm > 0.0f && Settings.ParcelDiameterCm <= 0.0f)
+		? FMath::Clamp(DiameterCm, Settings.ParcelMinDiameterCm, Settings.ParcelMaxDiameterCm)
+		: ChooseParcelDiameterCm(Moisture, Compaction);
 	S.DiameterJitter = Settings.ParcelDiameterJitter;
 	S.SpeedJitter = 0.25f;
 	S.Seed = SpawnSeed++;
@@ -2236,6 +2275,100 @@ void ADirtBox::SpawnParcels(FVector WorldPosCm, FVector VelocityCmS, float Sprea
 	ParcelSlotsRequested += Count;
 
 	PendingSpawns.Add(S);
+}
+
+// --- mud on the tyres ----------------------------------------------------------------
+
+namespace
+{
+	/** A volume the ledger can hold exactly: a whole number of its quanta. */
+	float DirtLedgerQuantise(float SolidCm3)
+	{
+		return FMath::RoundToFloat(FMath::Max(SolidCm3, 0.0f) * DirtSim::DepositScale) / DirtSim::DepositScale;
+	}
+}
+
+int32 ADirtBox::AcquireTyreSlot()
+{
+	for (int32 Slot = 0; Slot < DirtSim::MaxTyres; ++Slot)
+	{
+		if ((TyreSlotsUsed & (1u << Slot)) == 0)
+		{
+			TyreSlotsUsed |= (1u << Slot);
+			return Slot;
+		}
+	}
+	return -1;
+}
+
+void ADirtBox::ReleaseTyreSlot(int32 Slot)
+{
+	if (Slot >= 0 && Slot < DirtSim::MaxTyres)
+	{
+		TyreSlotsUsed &= ~(1u << Slot);
+	}
+}
+
+bool ADirtBox::PickUpOntoTyre(int32 Slot, FVector2D WorldXYCm, float RadiusCm, float SolidCm3)
+{
+	const float Volume = DirtLedgerQuantise(SolidCm3);
+	if (!bResourcesReady || !TyreMudRT || Slot < 0 || Slot >= DirtSim::MaxTyres || Volume <= 0.0f || RadiusCm <= 0.0f
+		|| PendingTyreOps.Num() >= DirtSim::MaxTyreOpsPerStep || PendingStrokes.Num() >= DirtSim::MaxStrokesPerStep)
+	{
+		return false;
+	}
+	// The tread lifts it off whole: what stays behind is not broken up.
+	const int32 Link = ScoopDirt(WorldXYCm, RadiusCm, Volume, 0.0f);
+	if (Link < 0)
+	{
+		return false;
+	}
+	FDirtTyreOp Op;
+	Op.Slot = Slot;
+	Op.Kind = DirtSim::TyreCredit;
+	Op.VolumeCm3 = Volume;
+	Op.Link = Link;
+	PendingTyreOps.Add(Op);
+	return true;
+}
+
+bool ADirtBox::FlingFromTyre(int32 Slot, FVector WorldPosCm, FVector VelocityCmS, float SpreadDeg, float SolidCm3, float Moisture, float DiameterCm)
+{
+	const float Volume = DirtLedgerQuantise(SolidCm3);
+	if (!bResourcesReady || !TyreMudRT || !ParcelGPU.IsValid() || Slot < 0 || Slot >= DirtSim::MaxTyres || Volume <= 0.0f
+		|| PendingTyreOps.Num() >= DirtSim::MaxTyreOpsPerStep)
+	{
+		return false;
+	}
+	// The draw's own shortfall slot follows the strokes': the clods spawned
+	// against it shrink to what the tyre really held.
+	FDirtTyreOp Op;
+	Op.Slot = Slot;
+	Op.Kind = DirtSim::TyreDraw;
+	Op.VolumeCm3 = Volume;
+	Op.Link = DirtSim::MaxStrokesPerStep + PendingTyreOps.Num();
+	PendingTyreOps.Add(Op);
+	// Mud comes off in plugs pressed together by the contact: not loose.
+	SpawnParcels(WorldPosCm, VelocityCmS, SpreadDeg, Volume, Moisture, 0.3f, Op.Link, DiameterCm);
+	return true;
+}
+
+void ADirtBox::ReadTyreMud(TArray<double>& OutCm3)
+{
+	OutCm3.Init(0.0, DirtSim::MaxTyres);
+	if (!TyreMudRT)
+	{
+		return;
+	}
+	if (FTextureRenderTargetResource* Res = TyreMudRT->GameThread_GetRenderTargetResource())
+	{
+		TArray<FLinearColor> Pixels;
+		Res->ReadLinearColorPixels(Pixels);
+		for (int32 i = 0; i < FMath::Min(Pixels.Num(), DirtSim::MaxTyres); ++i)
+		{
+			OutCm3[i] = static_cast<double>(DirtSedDecode(Pixels[i].R)) / DirtSim::DepositScale;
+		}
+	}
 }
 
 void ADirtBox::SpawnDust(FVector WorldPosCm, FVector VelocityCmS, float SpreadDeg, int32 Count, float Moisture)
@@ -2293,6 +2426,8 @@ void ADirtBox::ResetToTestbed()
 	PendingSpawns.Reset();
 	PendingDust.Reset();
 	PendingWater.Reset();
+	PendingTyreOps.Reset();
+	++WorldSerial;                // the reinit empties the tyres' ledger; the wheels forget their mud
 	// The world starts over: every tile pristine, nothing stored.
 	HarvestTileReadbacks(true);
 	InFlightTileReadbacks.Reset();
@@ -2315,6 +2450,8 @@ void ADirtBox::RebuildTerrainAndMesh()
 	PendingSpawns.Reset();        // scooped from ground that no longer exists
 	PendingDust.Reset();
 	PendingWater.Reset();
+	PendingTyreOps.Reset();
+	++WorldSerial;
 	Readback.Empty();
 	HarvestTileReadbacks(true);
 	InFlightTileReadbacks.Reset();
@@ -2357,8 +2494,21 @@ void ADirtBox::SetTerrainMode(EDirtTerrainMode NewMode)
 
 void ADirtBox::SetSimRegion(FVector2D CentreCm, float SizeCm)
 {
-	const float Clamped = (SizeCm > 0.0f) ? FMath::Clamp(SizeCm, 200.0f, Settings.WorldSizeCm) : 0.0f;
+	float Clamped = (SizeCm > 0.0f) ? FMath::Clamp(SizeCm, 200.0f, Settings.WorldSizeCm) : 0.0f;
 	const float OldCell = Settings.TexelSizeCm();
+
+	// "The same cells" has to mean the same size to the bit. A size that has
+	// been through float metres and back (51.2 m -> 5119.9995 cm) is a texel
+	// area one part in six million smaller: every cubic metre in the window
+	// audits short by that, every tile harvested or built in that state is
+	// booked at the wrong scale, and the builders sample a grid a hair off, so
+	// a cell on a feature edge can flip. That was the "+-100 cm3 a slide" of
+	// the track laps (docs/SoilPhysics.md 9p). Keep the size we have.
+	if (Clamped > 0.0f && Settings.SimRegionSizeCm > 0.0f
+		&& FMath::IsNearlyEqual(Clamped, Settings.SimRegionSizeCm, Settings.SimRegionSizeCm * 1e-4f))
+	{
+		Clamped = Settings.SimRegionSizeCm;
+	}
 
 	Settings.SimRegionSizeCm = Clamped;
 	const float RegionCm = Settings.RegionSizeCm();
@@ -2442,10 +2592,19 @@ void ADirtBox::RefreshReadback()
 			for (int32 i = 0; i < Pixels.Num(); ++i)
 			{
 				PondReadback[i] = Pixels[i].R;
-				SedimentReadback[i] = Pixels[i].G;
+				SedimentReadback[i] = DirtSedCm(Pixels[i].G);
 				SkinReadback[i] = Pixels[i].B;
 				BaseReadback[i] = Pixels[i].A;
 			}
+		}
+	}
+
+	LeakReadback.Reset();
+	if (LeakRT)
+	{
+		if (FTextureRenderTargetResource* LeakRes = LeakRT->GameThread_GetRenderTargetResource())
+		{
+			LeakRes->ReadLinearColorPixels(LeakReadback);
 		}
 	}
 }
@@ -2524,8 +2683,79 @@ FDirtAudit ADirtBox::RunAudit()
 	Audit.PondM3 = SumPondCm * AreaM3PerCm;
 	Audit.SuspendedM3 = SumSuspendedCm * AreaM3PerCm;
 
+	// Tile by tile: what each tile of the window holds against what it was
+	// built with, and the same for the cache. A tile that has been worked
+	// differs for a reason; a fresh one that differs is a leak with an address.
+	// Printed by DaDirt.TileCheck; an ordinary audit keeps to the totals.
+	if (bListTiles && TileCells > 0 && TilesPerSide > 0)
+	{
+		int32 Printed = 0;
+		for (int32 TY = 0; TY < TilesPerSide && Printed < 16; ++TY)
+		{
+			for (int32 TX = 0; TX < TilesPerSide && Printed < 16; ++TX)
+			{
+				double TileSolidCm = 0.0;
+				for (int32 Y = 0; Y < TileCells; ++Y)
+				{
+					const int32 Row = (TY * TileCells + Y) * Res + TX * TileCells;
+					for (int32 X = 0; X < TileCells; ++X)
+					{
+						TileSolidCm += Readback[Row + X].R;
+					}
+				}
+				const FIntPoint Tile = WindowTile + FIntPoint(TX, TY);
+				const TSharedPtr<FDirtTile>* Cached = TileCache.Find(Tile);
+				const double Pristine = (Cached && Cached->IsValid()) ? (*Cached)->PristineM3 : 0.0;
+				const double DiffCm3 = (TileSolidCm * AreaM3PerCm - Pristine) * 1e6;
+				if (FMath::Abs(DiffCm3) > 1.0)
+				{
+					UE_LOG(LogDirt, Log, TEXT("  tile (%d, %d) in the window holds %+.2f cm3 against its pristine volume"), Tile.X, Tile.Y, DiffCm3);
+					++Printed;
+				}
+			}
+		}
+		for (const TPair<FIntPoint, TSharedPtr<FDirtTile>>& Pair : TileCache)
+		{
+			if (Printed >= 32 || !Pair.Value.IsValid() || !Pair.Value->bHasState)
+			{
+				continue;
+			}
+			const double DiffCm3 = (Pair.Value->StoredM3 - Pair.Value->PristineM3) * 1e6;
+			if (FMath::Abs(DiffCm3) > 1.0)
+			{
+				UE_LOG(LogDirt, Log, TEXT("  tile (%d, %d) in the cache holds %+.2f cm3 against its pristine volume"), Pair.Key.X, Pair.Key.Y, DiffCm3);
+				++Printed;
+			}
+		}
+	}
+
+	// The water pass's own ledger: where a leak is, if it is there.
+	if (LeakReadback.Num() >= Res * Res)
+	{
+		double InCell = 0.0, Transport = 0.0, Deposited = 0.0, Detached = 0.0;
+		for (int32 i = 0; i < Res * Res; ++i)
+		{
+			const FLinearColor& L = LeakReadback[i];
+			InCell += L.R;
+			Transport += L.G;
+			Deposited += L.B;
+			Detached += L.A;
+			if (FMath::Abs(L.R) > FMath::Abs(Audit.WaterWorstCm))
+			{
+				Audit.WaterWorstCm = L.R;
+				Audit.WaterWorstCell = FIntPoint(i % Res, i / Res);
+			}
+		}
+		Audit.WaterInCellCm3 = InCell * Settings.TexelAreaCm2();
+		Audit.WaterTransportCm3 = Transport * Settings.TexelAreaCm2();
+		Audit.WaterDepositedM3 = Deposited * AreaM3PerCm;
+		Audit.WaterDetachedM3 = Detached * AreaM3PerCm;
+	}
+
 	// Dirt in the air, parcel by parcel. Blocking, like the rest of the audit.
-	if (Settings.bParcels && ParcelPosRT && ParcelGPU.IsValid() && ParcelGPU->bInitialised)
+	// Counted whether or not parcels are switched on: DaDirt.Parcels 0 freezes
+	// what is in the air rather than landing it, and it is still dirt.
+	if (ParcelPosRT && ParcelGPU.IsValid() && ParcelGPU->bInitialised)
 	{
 		if (FTextureRenderTargetResource* PosRes = ParcelPosRT->GameThread_GetRenderTargetResource())
 		{
@@ -2548,7 +2778,17 @@ FDirtAudit ADirtBox::RunAudit()
 	// cache is waited for, so the books are complete.
 	HarvestTileReadbacks(true);
 	Audit.StoredM3 = WorldStoredM3;
-	Audit.VolumeM3 = Audit.GroundM3 + Audit.AirborneM3 + Audit.StoredM3 + Audit.SuspendedM3;
+
+	// Dirt riding round on the tyres, from the GPU ledger.
+	{
+		TArray<double> TyreCm3;
+		ReadTyreMud(TyreCm3);
+		for (const double V : TyreCm3)
+		{
+			Audit.OnTyresM3 += V / 1000000.0;
+		}
+	}
+	Audit.VolumeM3 = Audit.GroundM3 + Audit.AirborneM3 + Audit.StoredM3 + Audit.SuspendedM3 + Audit.OnTyresM3;
 	Audit.DriftM3 = Audit.VolumeM3 - Audit.BaselineM3;
 	Audit.DriftPercent = (Audit.BaselineM3 > 0.0) ? 100.0 * Audit.DriftM3 / Audit.BaselineM3 : 0.0;
 	Audit.MinLayerCm = MinLayer;
@@ -2646,7 +2886,7 @@ float ADirtBox::GetSedimentAtWorld(FVector2D WorldXYCm) const
 	const FVector2f T = WorldToTexel(WorldXYCm);
 	const int32 X = FMath::Clamp(FMath::FloorToInt(T.X), 0, Res - 1);
 	const int32 Y = FMath::Clamp(FMath::FloorToInt(T.Y), 0, Res - 1);
-	return SedimentReadback[Y * Res + X];
+	return static_cast<float>(SedimentReadback[Y * Res + X]);
 }
 
 float ADirtBox::MaxScoopCm3(float SolidCm, float RadiusCm) const
@@ -2982,10 +3222,31 @@ static FAutoConsoleCommandWithWorldAndArgs GDirtAuditCmd(
 			UE_LOG(LogDirt, Log, TEXT("  in the air        %.4f m3   (%d parcels)"), A.AirborneM3, A.LiveParcels);
 			UE_LOG(LogDirt, Log, TEXT("  out of the window %.4f m3   (%d tiles cached, %d slides)"), A.StoredM3, Box->GetCachedTileCount(), Box->GetShiftCount());
 			UE_LOG(LogDirt, Log, TEXT("  in the run-off    %.4f m3   (suspended in water)"), A.SuspendedM3);
+			UE_LOG(LogDirt, Log, TEXT("  on the tyres      %.4f m3   (%.2f L of solids, mud in the tread)"), A.OnTyresM3, A.OnTyresM3 * 1000.0);
+			if (A.OnTyresM3 > 0.0)
+			{
+				// What each wheel thinks it carries, against the ledger: they part only
+				// where a scoop found bedrock or a step had no room.
+				TArray<double> TyreCm3;
+				Box->ReadTyreMud(TyreCm3);
+				for (TActorIterator<ADirtWheel> It(Box->GetWorld()); It; ++It)
+				{
+					const int32 Slot = It->GetTyreSlot();
+					if (TyreCm3.IsValidIndex(Slot))
+					{
+						// The estimate runs a frame ahead: the wheel's last requests are
+						// queued for the next step when the audit reads the ledger.
+						UE_LOG(LogDirt, Log, TEXT("    tyre %d: ledger %.2f cm3, the wheel's estimate %.2f cm3: %.2f kg of mud, knobs %.1f mm proud, I_L %.2f, held by %.1f kPa"),
+							Slot, TyreCm3[Slot], It->Mud.SolidCm3, It->Mud.MassKg, It->Mud.EffectiveKnobHeightM * 1000.0f, It->Mud.LiquidityIndex, It->Mud.HoldKPa);
+					}
+				}
+			}
 			UE_LOG(LogDirt, Log, TEXT("  total             %.4f m3"), A.VolumeM3);
 			UE_LOG(LogDirt, Log, TEXT("  baseline          %.4f m3"), A.BaselineM3);
 			UE_LOG(LogDirt, Log, TEXT("  drift             %+.5f m3  (%+.4f %%)  = %+.2f cm3"), A.DriftM3, A.DriftPercent, A.DriftM3 * 1000000.0);
 			UE_LOG(LogDirt, Log, TEXT("  water             %.3f m3 in the pores, %.4f m3 ponded"), A.PoreWaterM3, A.PondM3);
+			UE_LOG(LogDirt, Log, TEXT("  water pass ledger in-cell %+.2f cm3, transport %+.2f cm3; detached %.4f m3, settled %.4f m3; worst cell (%d, %d) %+.3g cm"),
+				A.WaterInCellCm3, A.WaterTransportCm3, A.WaterDetachedM3, A.WaterDepositedM3, A.WaterWorstCell.X, A.WaterWorstCell.Y, A.WaterWorstCm);
 			UE_LOG(LogDirt, Log, TEXT("  layer min / max   %.1f / %.1f cm (bulk)"), A.MinLayerCm, A.MaxLayerCm);
 			UE_LOG(LogDirt, Log, TEXT("  scraped to rock   %d cells"), A.BedrockExposedCells);
 			if (A.NegativeCells > 0)
@@ -2995,6 +3256,112 @@ static FAutoConsoleCommandWithWorldAndArgs GDirtAuditCmd(
 			UE_LOG(LogDirt, Log, TEXT("  steepest loose    %.1f deg  (repose setting %.1f)"),
 				A.MaxLooseSlopeDeg, Box->Settings.Soil(Box->Settings.DefaultSoil).LooseReposeDeg);
 			UE_LOG(LogDirt, Log, TEXT("  steepest anywhere %.1f deg"), A.MaxAnySlopeDeg);
+		}));
+
+void ADirtBox::CheckTiles()
+{
+	bListTiles = true;
+	RunAudit();
+	bListTiles = false;
+	RefreshReadback();
+	const int32 Res = Settings.SimResolution;
+	if (Readback.Num() < Res * Res || TileCells <= 0)
+	{
+		return;
+	}
+	TArray<float> TileBedrock;
+	TArray<FLinearColor> TileState;
+	TArray<uint8> TileSoil;
+	for (int32 TY = 0; TY < TilesPerSide; ++TY)
+	{
+		for (int32 TX = 0; TX < TilesPerSide; ++TX)
+		{
+			const FIntPoint Tile = WindowTile + FIntPoint(TX, TY);
+			BuildTile(Tile, TileBedrock, TileState, TileSoil);
+			int32 Differ = 0, MinX = TileCells, MinY = TileCells, MaxX = -1, MaxY = -1;
+			double SumDiffCm = 0.0, SumAbsCm = 0.0;
+			float Worst = 0.0f;
+			for (int32 Y = 0; Y < TileCells; ++Y)
+			{
+				const int32 Row = (TY * TileCells + Y) * Res + TX * TileCells;
+				for (int32 X = 0; X < TileCells; ++X)
+				{
+					const float D = Readback[Row + X].R - TileState[Y * TileCells + X].R;
+					if (D != 0.0f)
+					{
+						++Differ;
+						MinX = FMath::Min(MinX, X); MaxX = FMath::Max(MaxX, X);
+						MinY = FMath::Min(MinY, Y); MaxY = FMath::Max(MaxY, Y);
+						SumDiffCm += D;
+						SumAbsCm += FMath::Abs(D);
+						if (FMath::Abs(D) > FMath::Abs(Worst)) { Worst = D; }
+					}
+				}
+			}
+			double BuilderSumCm = 0.0;
+			for (const FLinearColor& S : TileState) { BuilderSumCm += S.R; }
+			const TSharedPtr<FDirtTile>* Cached = TileCache.Find(Tile);
+			if (Cached && Cached->IsValid() && (*Cached)->PristineState.Num() == TileCells * TileCells)
+			{
+				const TArray<FLinearColor>& P0 = (*Cached)->PristineState;
+				int32 WinDiff = 0, BuildDiff = 0, Shown = 0;
+				for (int32 Y = 0; Y < TileCells; ++Y)
+				{
+					const int32 Row = (TY * TileCells + Y) * Res + TX * TileCells;
+					for (int32 X = 0; X < TileCells; ++X)
+					{
+						const float W = Readback[Row + X].R;
+						const float B = TileState[Y * TileCells + X].R;
+						const float Q = P0[Y * TileCells + X].R;
+						if (W != Q) { ++WinDiff; }
+						if (B != Q)
+						{
+							++BuildDiff;
+							if (Shown < 6)
+							{
+								UE_LOG(LogDirt, Log, TEXT("    tile (%d, %d) cell (%d, %d): pristine %.7f, builder now %.7f, window %.7f, bedrock now %.4f"),
+									Tile.X, Tile.Y, X, Y, Q, B, W, TileBedrock[Y * TileCells + X]);
+								++Shown;
+							}
+						}
+					}
+				}
+				if (WinDiff > 0 || BuildDiff > 0)
+				{
+					UE_LOG(LogDirt, Log, TEXT("    tile (%d, %d): %d cells of the window and %d of the builder differ from the pristine state"), Tile.X, Tile.Y, WinDiff, BuildDiff);
+				}
+			}
+			const double BuilderVsPristineCm3 = (BuilderSumCm * Settings.TexelAreaCm2() / 1000000.0 - ((Cached && Cached->IsValid()) ? (*Cached)->PristineM3 : 0.0)) * 1e6;
+			if (Differ > 0 || FMath::Abs(BuilderVsPristineCm3) > 0.5)
+			{
+				UE_LOG(LogDirt, Log, TEXT("  tile (%d, %d): %d cells differ from the builder, in x %d..%d y %d..%d, net %+.3f cm3, gross %.3f cm3, worst %+.3g cm; the builder now gives %+.3f cm3 against the pristine sum"),
+					Tile.X, Tile.Y, Differ, MinX, MaxX, MinY, MaxY,
+					SumDiffCm * Settings.TexelAreaCm2(), SumAbsCm * Settings.TexelAreaCm2(), Worst, BuilderVsPristineCm3);
+			}
+		}
+	}
+	UE_LOG(LogDirt, Log, TEXT("  (tiles not listed match the builder cell for cell)"));
+}
+
+static FAutoConsoleCommandWithWorldAndArgs GDirtKeepPristineCmd(
+	TEXT("DaDirt.KeepPristine"),
+	TEXT("DaDirt.KeepPristine [0|1] - leak hunting: keep every tile's first-built state in memory (1 MB a tile) for DaDirt.TileCheck to compare against."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>& Args, UWorld*)
+		{
+			ADirtBox::bKeepPristine = ArgFloat(Args, 0, 1.0f) != 0.0f;
+		}));
+
+static FAutoConsoleCommandWithWorldAndArgs GDirtTileCheckCmd(
+	TEXT("DaDirt.TileCheck"),
+	TEXT("DaDirt.TileCheck - leak hunting: rebuild every window tile and report where the window differs from it, cell by cell."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>&, UWorld*)
+		{
+			if (ADirtBox* Box = GetDirtBoxOrWarn())
+			{
+				Box->CheckTiles();
+			}
 		}));
 
 static FAutoConsoleCommandWithWorldAndArgs GDirtEvapCmd(
@@ -3047,8 +3414,11 @@ static FAutoConsoleCommandWithWorldAndArgs GDirtProbeCmd(
 			float BaseC = S.G, BaseM = S.B;
 			const float SkinCm = Box->GetSkinAtWorld(World, &BaseC, &BaseM);
 			const bool bSkin = SkinCm > 1e-4f;
-			UE_LOG(LogDirt, Log, TEXT("Surface at (%.1f, %.1f) m is Z = %.1f cm  [%s, layer %.1f cm bulk / %.1f solid, compaction %.2f, moisture %.2f, pond %.2f cm%s%s]"),
-				Xm, Ym, SurfaceZ, *ProbeSoil.Name, DirtBulkCmSkin(S.R, bSkin ? SkinCm : 0.0f, S.G, bSkin ? BaseC : S.G, ProbeSoil, Box->Settings), S.R, S.G, S.B, PondHere,
+			uint32 SolidBits = 0, SurfaceBits = 0;
+			FMemory::Memcpy(&SolidBits, &S.R, sizeof(SolidBits));
+			FMemory::Memcpy(&SurfaceBits, &S.A, sizeof(SurfaceBits));
+			UE_LOG(LogDirt, Log, TEXT("Surface at (%.1f, %.1f) m is Z = %.1f cm  [%s, layer %.1f cm bulk / %.6f solid (bits %08X, surface bits %08X), compaction %.2f, moisture %.2f, pond %.2f cm%s%s]"),
+				Xm, Ym, SurfaceZ, *ProbeSoil.Name, DirtBulkCmSkin(S.R, bSkin ? SkinCm : 0.0f, S.G, bSkin ? BaseC : S.G, ProbeSoil, Box->Settings), S.R, SolidBits, SurfaceBits, S.G, S.B, PondHere,
 				PondHere > 0.05f ? *FString::Printf(TEXT(", water top at Z = %.1f cm, %.3f cm of dirt in it"), SurfaceZ + PondHere, SedHere) : TEXT(""),
 				bSkin ? *FString::Printf(TEXT(", skin %.1f cm over base compaction %.2f moisture %.2f"), SkinCm, BaseC, BaseM) : TEXT(""));
 		}));
@@ -3301,8 +3671,11 @@ static FAutoConsoleCommandWithWorldAndArgs GDirtFocusCmd(
 					Centre = FVector2D(It->GetActorLocation() - Box->GetActorLocation());
 					break;
 				}
-				const float SizeM = ArgFloat(Args, 1, Box->Settings.IsFocused() ? Box->Settings.RegionSizeCm() * 0.01f : 40.0f);
-				Box->SetSimRegion(Centre, SizeM * 100.0f);
+				// The size stays in centimetres unless one is asked for: a round
+				// trip through float metres is not the same number (SetSimRegion).
+				const float SizeCm = Args.IsValidIndex(1) ? ArgFloat(Args, 1, 40.0f) * 100.0f
+									: (Box->Settings.IsFocused() ? Box->Settings.RegionSizeCm() : 4000.0f);
+				Box->SetSimRegion(Centre, SizeCm);
 				Box->SetFollowWheel(true);
 				UE_LOG(LogDirt, Log, TEXT("Following the wheel: the window slides by %.1f m tiles and every rut is kept."),
 					Box->Settings.RegionSizeCm() * 0.01f / 4.0f);
@@ -3570,7 +3943,7 @@ static FAutoConsoleCommandWithWorldAndArgs GDirtOrbitCmd(
 
 static FAutoConsoleCommandWithWorldAndArgs GDirtWheelPartsCmd(
 	TEXT("DaDirt.WheelParts"),
-	TEXT("DaDirt.WheelParts <rut> <pack> <roost> <spray> <splash> [plough=1] - 0/1 each; switch the wheel's marks on the dirt off one at a time."),
+	TEXT("DaDirt.WheelParts <rut> <pack> <roost> <spray> <splash> [plough=1] [mud=1] - 0/1 each; switch the wheel's marks on the dirt off one at a time."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
 		[](const TArray<FString>& Args, UWorld* World)
 		{
@@ -3582,8 +3955,9 @@ static FAutoConsoleCommandWithWorldAndArgs GDirtWheelPartsCmd(
 				It->bPartSpray = ArgInt(Args, 3, 1) != 0;
 				It->bPartSplash = ArgInt(Args, 4, 1) != 0;
 				It->bPartPlough = ArgInt(Args, 5, 1) != 0;
-				UE_LOG(LogDirt, Log, TEXT("Wheel parts: rut %d pack %d roost %d spray %d splash %d plough %d."),
-					It->bPartRut, It->bPartPack, It->bPartRoost, It->bPartSpray, It->bPartSplash, It->bPartPlough);
+				It->bPartMud = ArgInt(Args, 6, 1) != 0;
+				UE_LOG(LogDirt, Log, TEXT("Wheel parts: rut %d pack %d roost %d spray %d splash %d plough %d mud %d."),
+					It->bPartRut, It->bPartPack, It->bPartRoost, It->bPartSpray, It->bPartSplash, It->bPartPlough, It->bPartMud);
 				return;
 			}
 			UE_LOG(LogDirt, Warning, TEXT("No test wheel. DaDirt.Wheel <x> <y> first."));

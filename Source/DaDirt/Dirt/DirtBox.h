@@ -35,6 +35,8 @@ struct FDirtTile
 {
 	TArray<FLinearColor> State;      // R solid cm, G compaction, B moisture, A surface
 	TArray<FLinearColor> Pond;       // R pond cm, G suspended solid cm, B skin cm, A packed base (compaction, moisture)
+	/** Leak hunting only (DaDirt.KeepPristine 1 before the tiles are built): the state the tile was first built with. */
+	TArray<FLinearColor> PristineState;
 	/** Solid m^3 the builder gave this tile: its share of the world baseline. */
 	double PristineM3 = 0.0;
 	/** Solid m^3 it held when it last left the window; counted while it is out. */
@@ -73,6 +75,8 @@ struct FDirtAudit
 	double StoredM3 = 0.0;
 	/** Solid dirt suspended in run-off, on its way somewhere. */
 	double SuspendedM3 = 0.0;
+	/** Solid dirt riding round on the tyres (the GPU ledger, docs/SoilPhysics.md 6c). */
+	double OnTyresM3 = 0.0;
 	/** Ground + airborne: what must match the baseline. */
 	double VolumeM3 = 0.0;
 	double BaselineM3 = 0.0;
@@ -93,6 +97,15 @@ struct FDirtAudit
 	float MinSolidCm = 0.0f;
 	float MaxLooseSlopeDeg = 0.0f;
 	float MaxAnySlopeDeg = 0.0f;
+	/** The water pass's own ledger since the last reset: what its cells lost
+	 *  inside themselves (should be 0), and sediment sent minus received
+	 *  (should be 0), in cm3; the cell with the worst in-cell error. */
+	double WaterInCellCm3 = 0.0;
+	double WaterTransportCm3 = 0.0;
+	double WaterDepositedM3 = 0.0;
+	double WaterDetachedM3 = 0.0;
+	FIntPoint WaterWorstCell = FIntPoint::ZeroValue;
+	float WaterWorstCm = 0.0f;
 };
 
 UCLASS()
@@ -210,7 +223,30 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "DaDirt")
 	void SpawnParcels(FVector WorldPosCm, FVector VelocityCmS, float SpreadDeg, float VolumeCm3,
-					  float Moisture, float Compaction, int32 ScoopStrokeIndex = -1);
+					  float Moisture, float Compaction, int32 ScoopStrokeIndex = -1, float DiameterCm = -1.0f);
+
+	// --- mud on the tyres (docs/SoilPhysics.md 6c) ---------------------------------
+	// A tyre's mud is dirt like any other: it leaves the ground by a scoop, rides
+	// in a GPU ledger the audit counts ("on the tyres"), and leaves the tyre as
+	// parcels. The wheel's own model (DirtMud.h) decides how much; these move it.
+
+	/** A ledger slot for one tyre's mud, or -1 if all DirtSim::MaxTyres are taken. */
+	int32 AcquireTyreSlot();
+
+	/** Give a slot back. Shed what the tyre carries first (FlingFromTyre): the ledger keeps whatever is left in it. */
+	void ReleaseTyreSlot(int32 Slot);
+
+	/** Lift solid cm3 off the ground onto a tyre: a scoop and its credit to the ledger, both or neither. False if this step has no room. */
+	bool PickUpOntoTyre(int32 Slot, FVector2D WorldXYCm, float RadiusCm, float SolidCm3);
+
+	/** Throw solid cm3 off a tyre as clods: a ledger draw and the parcels it feeds, both or neither. The clods carry what the tyre really held, up to the request. */
+	bool FlingFromTyre(int32 Slot, FVector WorldPosCm, FVector VelocityCmS, float SpreadDeg, float SolidCm3, float Moisture, float DiameterCm);
+
+	/** Goes up whenever the world starts over and the ledger is emptied; a wheel that sees it change forgets its mud. */
+	int32 GetWorldSerial() const { return WorldSerial; }
+
+	/** Solid cm3 on each tyre, straight from the GPU ledger. Blocking, like the audit. */
+	void ReadTyreMud(TArray<double>& OutCm3);
 
 	/**
 	 * Puff dust: Count motes from a world position with a velocity over a cone.
@@ -275,6 +311,12 @@ public:
 
 	/** Run a volume-conservation audit against the CPU copy. Refreshes it first. */
 	FDirtAudit RunAudit();
+
+	/** Leak hunting: rebuild every window tile from the builders and report, cell by cell, where the window differs. */
+	void CheckTiles();
+	static bool bKeepPristine;
+	/** Set while DaDirt.TileCheck runs the audit, so it lists every tile that differs from its pristine volume. */
+	bool bListTiles = false;
 
 	/** Total surface height in cm at a world XY, from the last readback. */
 	float GetSurfaceHeightAtWorld(FVector2D WorldXYCm) const;
@@ -479,6 +521,14 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UTextureRenderTarget2D> DebugRT;
 
+	/** The water pass's per-cell conservation ledger, for hunting leaks (see the audit). */
+	UPROPERTY(Transient)
+	TObjectPtr<UTextureRenderTarget2D> LeakRT;
+
+	/** The tyres' mud ledger, DirtSim::MaxTyres x 1. See DirtTyreMud.usf. */
+	UPROPERTY(Transient)
+	TObjectPtr<UTextureRenderTarget2D> TyreMudRT;
+
 	/** Parcel state, ParcelPoolSide^2 texels each. See DirtParcels.usf. */
 	UPROPERTY(Transient)
 	TObjectPtr<UTextureRenderTarget2D> ParcelPosRT;
@@ -530,13 +580,17 @@ private:
 
 	/** Water pours waiting for the next sim step. */
 	TArray<FDirtWaterSource> PendingWater;
+	TArray<FDirtTyreOp> PendingTyreOps;
+	uint32 TyreSlotsUsed = 0;
+	int32 WorldSerial = 0;
 
 	/** CPU mirror of the dirt state, from the last RefreshReadback. */
 	TArray<FLinearColor> Readback;
 
 	/** CPU mirror of the pond, from the last RefreshReadback. */
 	TArray<float> PondReadback;
-	TArray<float> SedimentReadback;
+	TArray<double> SedimentReadback;    // solid cm, decoded from the count (DirtSedCm)
+	TArray<FLinearColor> LeakReadback;
 	TArray<float> SkinReadback;       // skin thickness cm
 	TArray<float> BaseReadback;       // packed base compaction and moisture
 

@@ -6,7 +6,7 @@ def load(name):
     p = f"Saved/Logs/Run{name}.log"
     return open(p, encoding="utf-8", errors="ignore").read() if os.path.exists(p) else ""
 
-PROBE = re.compile(r"Surface at \(([-0-9.]+), ([-0-9.]+)\) m is Z = ([-0-9.]+) cm  \[([a-z]+), layer ([0-9.]+) cm bulk / ([0-9.]+) solid, compaction ([0-9.]+), moisture ([0-9.]+)")
+PROBE = re.compile(r"Surface at \(([-0-9.]+), ([-0-9.]+)\) m is Z = ([-0-9.]+) cm  \[([a-z]+), layer ([0-9.]+) cm bulk / ([0-9.]+) solid(?: \(bits [0-9A-F]+, surface bits [0-9A-F]+\))?, compaction ([0-9.]+), moisture ([0-9.]+)")
 STATUS = re.compile(r"Wheel at \(([-0-9.]+), ([-0-9.]+)\) m hdg ([-0-9.]+): ([0-9.]+) m/s.*?slip ([-+0-9.]+) m/s \(i ([-+0-9.]+)\), grip ([0-9.]+), traction ([-0-9]+) N, sink ([0-9.]+) cm.*?heap ([0-9.]+) cm carried ([0-9.]+) plough ([0-9]+) N.*?lateral ([-0-9]+) N at ([0-9.]+) deg, dyn ([-+0-9.]+) g, impact ([0-9.]+) g ([0-9.]+) cm, patch [0-9.]+ mm wide at [-+0-9.]+ cm, compaction ([0-9.]+).*?(on ground|airborne) \(air ([0-9.]+) s, max ([0-9.]+) cm\), odometer ([0-9.]+) m, roost ([0-9.]+) L, ploughed ([0-9.]+) L, shoved ([0-9.]+) L")
 SCRIPT = re.compile(r"DirtScript> (.*)")
 DRIFT = re.compile(r"drift\s+([-+0-9.]+) m3.*?= ([-+0-9.]+) cm3")

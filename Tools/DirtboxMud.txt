@@ -1,0 +1,138 @@
+# Mud on the tyre (docs/SoilPhysics.md 6c). Lanes of the pad are loosened and wetted,
+# and the test wheel drives through them. Status lines print the mud: kg, how far the
+# knobs still stand proud of it, its liquidity index, what holds it (kPa), litres
+# picked up and flung. The audit counts it "on the tyres" and lists each wheel's
+# estimate beside the GPU ledger (the estimate runs a frame ahead of the ledger).
+# The pad runs X = -6..12, Y = -30..30; the soil quilt is Y = 20..30, kept clear. The
+# 40 m window on (3, -5) covers Y = -24..16, and the wheel reads 2.7 m round itself, so
+# everything happens in Y = -20..12.
+#   lane A, X = -3: loam, soaked, Y -17..-5
+#   lane B, X =  3: loam, wet (Wet 0.6 a dab), Y -17..-9
+#   lane C, X =  9: clay, soaked, Y -15..-7
+#   disc,  (3, 8): sand, soaked
+wait 2 startup
+DaDirt.Mode testbed
+sun -22 35
+DaDirt.Reset
+wait 1
+DaDirt.Focus 3 -5 40
+wait 1
+
+# --- 0. dry loam: nothing sticks -------------------------------------------------------
+DaDirt.Wheel 0 -20 90
+DaDirt.Drive 0.5 0 0
+wait 2 dry_drive
+DaDirt.Drive 0 0 1
+wait 1
+DaDirt.Audit
+
+# --- the lanes: loosened, then wetted, a dab every 1.5 m --------------------------------
+DaDirt.Soil clay 9 -11 3.5
+DaDirt.Soil sand 3 8 2.5
+DaDirt.Loosen -3 -16 200 1
+DaDirt.Loosen -3 -13 200 1
+DaDirt.Loosen -3 -10 200 1
+DaDirt.Loosen -3 -7 200 1
+DaDirt.Loosen 3 -16 200 1
+DaDirt.Loosen 3 -13 200 1
+DaDirt.Loosen 3 -10 200 1
+DaDirt.Loosen 9 -14 200 1
+DaDirt.Loosen 9 -11 200 1
+DaDirt.Loosen 9 -8 200 1
+DaDirt.Loosen 3 8 200 1
+wait 0.5
+DaDirt.Wet -3 -16 200 1
+DaDirt.Wet -3 -14.5 200 1
+DaDirt.Wet -3 -13 200 1
+DaDirt.Wet -3 -11.5 200 1
+DaDirt.Wet -3 -10 200 1
+DaDirt.Wet -3 -8.5 200 1
+DaDirt.Wet -3 -7 200 1
+DaDirt.Wet 3 -16 200 0.6
+DaDirt.Wet 3 -14.5 200 0.6
+DaDirt.Wet 3 -13 200 0.6
+DaDirt.Wet 3 -11.5 200 0.6
+DaDirt.Wet 3 -10 200 0.6
+DaDirt.Wet 9 -14 200 1
+DaDirt.Wet 9 -12.5 200 1
+DaDirt.Wet 9 -11 200 1
+DaDirt.Wet 9 -9.5 200 1
+DaDirt.Wet 9 -8 200 1
+DaDirt.Wet 3 7 200 1
+DaDirt.Wet 3 8.5 200 1
+wait 1 wetted
+DaDirt.Probe -3 -12
+DaDirt.Probe 3 -12
+DaDirt.Probe 9 -11
+DaDirt.Probe 3 8
+DaDirt.Audit
+camera -3 -24 2.0 -18 90
+wait 0.4
+screenshot mud_00_lanes
+
+# --- 1. a burnout in soaked loam: picked up, flung, a mud roost --------------------------
+DaDirt.Wheel -3 -12 90
+DaDirt.Anchor 1
+DaDirt.Drive 1 0 0
+camera -3 -16 1.2 -12 90
+wait 2.5 soaked_burnout
+screenshot mud_01_burnout
+DaDirt.Drive 0 0 1
+wait 1.5 burnout_stopped
+DaDirt.Anchor 0
+DaDirt.Audit
+
+# --- 2. rolling through soaked loam and out onto the dry pad ----------------------------
+DaDirt.Wheel -3 -20 90
+DaDirt.Follow 1
+DaDirt.Drive 0.5 0 0
+wait 3 soaked_rolling
+screenshot mud_02_rolling
+DaDirt.Audit
+wait 2 soaked_out
+DaDirt.Drive 0 0 1
+wait 2 soaked_stopped
+DaDirt.Follow 0
+DaDirt.Audit
+
+# --- 3. wet loam ---------------------------------------------------------------------------
+DaDirt.Wheel 3 -20 90
+DaDirt.Follow 1
+DaDirt.Drive 0.5 0 0
+wait 3 wet_rolling
+DaDirt.Audit
+wait 2 wet_out
+DaDirt.Drive 0 0 1
+wait 2 wet_stopped
+DaDirt.Follow 0
+DaDirt.Audit
+
+# --- 4. soaked clay, then the mud dries on the parked tyre --------------------------------
+DaDirt.Wheel 9 -19 90
+DaDirt.Follow 1
+DaDirt.Drive 0.5 0 0
+wait 3 clay_rolling
+DaDirt.Audit
+wait 2 clay_out
+DaDirt.Drive 0 0 1
+wait 2 clay_stopped
+DaDirt.Follow 0
+DaDirt.Audit
+DaDirt.Evap 20
+wait 6 clay_drying
+DaDirt.Audit
+DaDirt.Evap 1
+
+# --- 5. soaked sand: non-plastic, never sticks ---------------------------------------------
+DaDirt.Wheel 3 4 90
+DaDirt.Drive 0.5 0 0
+wait 2.5 sand_rolling
+DaDirt.Drive 0 0 1
+wait 1.5
+DaDirt.Audit
+
+# --- 6. a new wheel: the old one throws what it carries as it goes -------------------------
+DaDirt.Wheel -3 -2 90
+wait 3 shed
+DaDirt.Audit
+quit

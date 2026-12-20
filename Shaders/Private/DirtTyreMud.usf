@@ -1,0 +1,78 @@
+// DaDirt — the mud on the tyres: the ledger of dirt that rides round on a wheel.
+// docs/SoilPhysics.md section 6c.
+//
+// One texel per tyre in DirtTyreMud (DIRT_MAX_TYRES x 1). Its x channel is the
+// solid volume on that tyre as an INTEGER count of 1 / DIRT_DEPOSIT_SCALE cm3,
+// kept as raw bits (DirtSedEncode / DirtSedDecode, the suspended sediment's
+// trick): integers add exactly, and nothing does float arithmetic on the
+// pattern. The other channels are unused. One thread runs the step's entries
+// in order, so there are no races and no atomics:
+//
+//   CREDIT  the tyre picked up what a scoop of this step asked for, less what
+//           that scoop could not find (its shortfall, from the brush pass)
+//   DRAW    clods leave the tyre: as much as it holds, up to the request. What
+//           it does not hold is written as the shortfall of the draw's own slot,
+//           which the parcel spawn pass reads like any scoop's, so the clods
+//           carry exactly what left the tyre
+//
+// Nothing is ever cleared but the whole ledger when the world starts over: a
+// wheel that goes away sheds what it carries as a draw first.
+//
+// DirtTyreClearAll empties every tyre: the world has started over. The audit
+// reads the texture back and counts it as "on the tyres".
+
+#include "DirtCommon.ush"
+
+int DirtTyreOpCount;
+int DirtTyreClearAll;
+float4 DirtTyreOpA[DIRT_MAX_TYRE_OPS];   // slot, kind, solid cm3 (a whole count of quanta), link
+RWTexture2D<float4> DirtTyreMud;
+RWStructuredBuffer<uint> DirtScoopShortfall;
+
+[numthreads(1, 1, 1)]
+void MainTyreMudCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DirtTyreClearAll != 0)
+	{
+		[loop]
+		for (int T = 0; T < DIRT_MAX_TYRES; ++T)
+		{
+			DirtTyreMud[int2(T, 0)] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
+	}
+
+	[loop]
+	for (int i = 0; i < DirtTyreOpCount; ++i)
+	{
+		const int Slot = (int)DirtTyreOpA[i].x;
+		const int Kind = (int)DirtTyreOpA[i].y;
+		const uint Want = (uint)(max(DirtTyreOpA[i].z, 0.0f) * DIRT_DEPOSIT_SCALE + 0.5f);
+		const int Link = (int)DirtTyreOpA[i].w;
+		if (Slot < 0 || Slot >= DIRT_MAX_TYRES)
+		{
+			continue;
+		}
+
+		const int2 P = int2(Slot, 0);
+		float4 M = DirtTyreMud[P];
+		uint Solid = DirtSedDecode(M.x);
+
+		if (Kind == DIRT_TYRE_CREDIT)
+		{
+			const uint Short = (Link >= 0 && Link < DIRT_MAX_STROKES_PER_STEP) ? DirtScoopShortfall[Link] : 0u;
+			Solid += Want - min(Short, Want);
+		}
+		else if (Kind == DIRT_TYRE_DRAW)
+		{
+			const uint Granted = min(Want, Solid);
+			Solid -= Granted;
+			if (Link >= DIRT_MAX_STROKES_PER_STEP && Link < DIRT_SHORTFALL_SLOTS)
+			{
+				DirtScoopShortfall[Link] = Want - Granted;
+			}
+		}
+
+		M.x = DirtSedEncode(Solid);
+		DirtTyreMud[P] = M;
+	}
+}

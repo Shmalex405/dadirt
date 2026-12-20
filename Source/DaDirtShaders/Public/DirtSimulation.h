@@ -102,6 +102,24 @@ struct FDirtParcelSpawn
 };
 
 /**
+ * One entry in a tyre's mud ledger this step (DirtTyreMud.usf). The ledger is
+ * the truth about how much dirt rides on a wheel; the wheel's own model only
+ * says what to ask for. Kind is DirtSim::TyreCredit (what a scoop of this step
+ * took, less its shortfall, joins the tyre) or TyreDraw (clods leave the tyre:
+ * as much as it holds, up to the volume, and the parcels linked to it carry
+ * exactly that). Nothing is cleared but the whole ledger, on a fresh world.
+ */
+struct FDirtTyreOp
+{
+	int32 Slot = 0;
+	int32 Kind = 0;
+	/** Solid cm3, a whole number of 1 / DirtSim::DepositScale so the ledger's integer is exact. */
+	float VolumeCm3 = 0.0f;
+	/** Credit: the scoop stroke's index in the step. Draw: its own shortfall slot, MaxStrokesPerStep + n. */
+	int32 Link = -1;
+};
+
+/**
  * GPU-side bookkeeping for one parcel pool that has no UTexture equivalent: the
  * free-list stack and its counters. Created lazily on the render thread and kept
  * for the life of the Dirtbox. The counters are read back to the game thread a
@@ -240,6 +258,9 @@ struct FDirtSimFrame
 	/** Water poured this step. */
 	TArray<FDirtWaterSource> WaterSources;
 
+	/** Mud joining and leaving the tyres this step, in order. Run after the brush, before the parcel spawns. */
+	TArray<FDirtTyreOp> TyreOps;
+
 	/** Reseed the state from InitialState before doing anything else. */
 	bool bReinitialise = false;
 
@@ -267,6 +288,8 @@ struct FDirtSimFrame
 	FRHITexture* Display = nullptr;        // RGBA32F, sampled by the material
 	FRHITexture* NormalOut = nullptr;      // RGBA16F, encoded world normal
 	FRHITexture* DebugOut = nullptr;       // RGBA16F, base colour / debug view
+	FRHITexture* LeakOut = nullptr;        // RGBA32F, the water pass's per-cell conservation ledger (leak hunting)
+	FRHITexture* TyreMud = nullptr;        // RGBA32F, DirtSim::MaxTyres x 1: x the solid on each tyre as an integer count (raw bits)
 
 	FRHITexture* ParcelPos = nullptr;      // RGBA32F, ParcelRes^2
 	FRHITexture* ParcelVel = nullptr;
@@ -282,7 +305,7 @@ struct FDirtSimFrame
 
 	bool IsValid() const
 	{
-		return BaseHeight && SoilIn && InitialState && InitialPond && StateA && StateB && PondA && PondB && Display && NormalOut && DebugOut
+		return BaseHeight && SoilIn && InitialState && InitialPond && StateA && StateB && PondA && PondB && Display && NormalOut && DebugOut && LeakOut
 			&& SoilTable.Num() == DirtSim::MaxSoils * DirtSim::SoilRows;
 	}
 
@@ -319,6 +342,15 @@ namespace DirtSim
 
 	/** Fixed-point steps per cm^3 in the deposit textures. Must match DIRT_DEPOSIT_SCALE. */
 	constexpr float DepositScale = 65536.0f;
+
+	/** Tyres with a mud ledger, and ledger entries per step. Must match DIRT_MAX_TYRES / DIRT_MAX_TYRE_OPS in DirtCommon.ush. */
+	constexpr int32 MaxTyres = 8;
+	constexpr int32 MaxTyreOpsPerStep = 16;
+	/** The shortfall buffer: one slot per stroke, then one per tyre draw. Must match DIRT_SHORTFALL_SLOTS. */
+	constexpr int32 ShortfallSlots = MaxStrokesPerStep + MaxTyreOpsPerStep;
+	/** FDirtTyreOp kinds. Must match DIRT_TYRE_* in DirtCommon.ush. */
+	constexpr int32 TyreCredit = 0;
+	constexpr int32 TyreDraw = 1;
 
 	/** Parcel counter slots. Must match DIRT_PARCEL_COUNTER_* in DirtCommon.ush. */
 	constexpr int32 ParcelCounterFree = 0;

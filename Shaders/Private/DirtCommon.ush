@@ -188,6 +188,37 @@ float DirtBulkCmSkin(float SolidCm, float SkinCm, float Cs, float Cb, uint Soil)
 	return SkinSolid / Fs + DirtBulkCm(max(SolidCm, 0.0f) - SkinSolid, Cb, Soil);
 }
 
+// ---------------------------------------------------------------------------
+// Suspended sediment: an integer count, not a float
+// ---------------------------------------------------------------------------
+// The dirt carried by run-off (the pond texture's y channel) is an integer
+// count of DIRT_SED_QUANTUM_CM, kept as raw bits in the float channel. As a
+// float it rounded on every add and every hand-off, the same way thousands of
+// times in the same puddle, and the audit lost a litre a minute under a storm
+// (docs/SoilPhysics.md 9p). Integers add exactly; the transfer between two
+// cells is the same integer at both ends; the layer side is compensated so the
+// column changes by exactly the quanta the count does. Every other pass and
+// the tile cache move the bits unchanged (only arithmetic could disturb a
+// float pattern, and nothing does arithmetic on this one). The count is
+// offset by 0x40000000 so the pattern is always a normal, positive float and
+// a plain 0.0f (a fresh tile) reads as no sediment. MIRRORED in C++
+// (DirtSedDecode in DirtSimTypes.h) for the audit and the probe.
+#define DIRT_SED_QUANTUM_CM (1.0f / 16777216.0f)   // 2^-24 cm; the count tops out at 63 cm of solid
+#define DIRT_SED_PER_CM 16777216.0f
+#define DIRT_SED_BIAS 0x40000000u
+#define DIRT_SED_MAX 0x3F7FFFFFu                   // keeps the pattern below the NaN space
+
+uint DirtSedDecode(float Bits)
+{
+	const uint B = asuint(Bits);
+	return (B >= DIRT_SED_BIAS) ? B - DIRT_SED_BIAS : 0u;
+}
+
+float DirtSedEncode(uint Count)
+{
+	return asfloat(DIRT_SED_BIAS + min(Count, DIRT_SED_MAX));
+}
+
 // Surface height of a cell with its skin: state S and pond texel W.
 float DirtSurfaceSkin(float4 S, float4 W, int2 P)
 {
@@ -396,3 +427,13 @@ float DirtBrushRimWeight(float R, float CoreRadius, float RimRadius)
 // fixed point, by the stroke's index within the step. The parcels spawned for
 // that scoop are shrunk by it, so they never land dirt that never left.
 #define DIRT_MAX_STROKES_PER_STEP 256
+
+// Mud on the tyres (DirtTyreMud.usf): a ledger texel per tyre, and the step's
+// entries. A draw writes its own shortfall into the slots after the strokes',
+// so the clods it spawns carry exactly what left the tyre. Must match
+// DirtSim::MaxTyres, MaxTyreOpsPerStep, ShortfallSlots and Tyre* in DirtSimulation.h.
+#define DIRT_MAX_TYRES 8
+#define DIRT_MAX_TYRE_OPS 16
+#define DIRT_SHORTFALL_SLOTS (DIRT_MAX_STROKES_PER_STEP + DIRT_MAX_TYRE_OPS)
+#define DIRT_TYRE_CREDIT 0
+#define DIRT_TYRE_DRAW 1

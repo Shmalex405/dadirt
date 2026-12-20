@@ -74,7 +74,21 @@ screenshot persist_02_two_passes
 DaDirt.Info
 DaDirt.Audit
 
-# --- 5. widen back out: everything folds into the whole box ---------------------------
+# --- 5. the flush: dirt in the air over ground that leaves the window ------------------
+# 8 L thrown up over the south-west tile, then a diagonal slide while it is airborne.
+# It must come down in the tile it left (DaDirt.TileCheck lists nothing: scoop and
+# landing cancel in tile (6, 3)), not in the tile next door, and the audit stays at zero.
+DaDirt.Focus 3 -15 40
+wait 1
+DaDirt.Throw 3 -30 4 8 90 60
+DaDirt.Throw 3 -30 4 8 -90 60
+wait 0.3 flush_airborne
+DaDirt.Focus 13 -5 40
+wait 3 flush_slid
+DaDirt.TileCheck
+DaDirt.Audit
+
+# --- 6. widen back out: everything folds into the whole box ---------------------------
 DaDirt.Focus off
 wait 1
 DaDirt.Audit

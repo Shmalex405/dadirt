@@ -23,6 +23,7 @@
 Texture2D<float4> DirtInitialState;   // CPU-built starting state (.r already solid cm)
 RWTexture2D<float4> DirtStateOut;
 RWTexture2D<float4> DirtPondOut;      // x ponded water cm, y suspended solid cm, z skin cm, w packed base
+RWTexture2D<float4> DirtLeakOut;      // the water pass's per-cell conservation ledger, zeroed here
 
 [numthreads(DIRT_THREADGROUP_SIZE, DIRT_THREADGROUP_SIZE, 1)]
 void MainInitCS(uint3 DispatchThreadId : SV_DispatchThreadID)
@@ -41,6 +42,7 @@ void MainInitCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	DirtStateOut[P] = S;
 	DirtPondOut[P] = float4(0.0f, 0.0f, 0.0f, DirtPackBase(S.g, S.b));
+	DirtLeakOut[P] = float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 #endif // DIRT_INIT_PASS
@@ -738,6 +740,11 @@ float4 DirtWaterSource[DIRT_MAX_WATER_SOURCES];   // centre.xy (cells), core rad
 Texture2D<float4> DirtPondIn;
 RWTexture2D<float4> DirtPondOut;      // x ponded water cm, y suspended solid cm, z skin cm, w packed base
 RWTexture2D<float4> DirtStateOut;
+// Leak ledger, accumulated per cell and summed by the audit: x the cell's own
+// conservation error this pass (layer + sediment change, less what came in,
+// plus what went out: zero if the pass is exact), y sediment out minus in
+// (sums to zero over the grid if transport is symmetric), z deposited, w detached.
+RWTexture2D<float4> DirtLeakOut;
 
 float PondHead(int2 Q)
 {
@@ -766,6 +773,40 @@ void ComputePondOutflow(int2 P, out float Out[4], out float Scale)
 	Scale = (Sum > Pond) ? (Pond / max(Sum, 1e-6f)) : 1.0f;
 }
 
+// The sediment cell C sends each of its four neighbours this step, as integer
+// counts: the share of its water that goes that way, of the count it holds.
+// C subtracts all four; each neighbour adds its one; so the numbers must be
+// bit-identical at both ends, which they are because everything here is a
+// function of C's own texel and its outflows, evaluated the same way (precise
+// stops the compiler contracting one inlined copy and not the other). Never
+// more than C holds: any excess from rounding is trimmed in a fixed order.
+void DirtSedTerms(int2 C, float Out[4], float Scale, out uint Terms[4])
+{
+	const float2 CW = DirtPondIn.Load(int3(C, 0)).xy;
+	const uint Count = DirtSedDecode(CW.y);
+	precise float CountF = (float)Count;
+	uint Sum = 0u;
+	UNROLL
+	for (int k = 0; k < 4; ++k)
+	{
+		precise float Share = (CW.x > 1e-5f) ? min(Out[k] * Scale / CW.x, 1.0f) : 0.0f;
+		precise float T = floor(CountF * Share);
+		Terms[k] = (uint)max(T, 0.0f);
+		Sum += Terms[k];
+	}
+	if (Sum > Count)
+	{
+		uint Excess = Sum - Count;
+		UNROLL
+		for (int k = 0; k < 4; ++k)
+		{
+			const uint Cut = min(Excess, Terms[k]);
+			Terms[k] -= Cut;
+			Excess -= Cut;
+		}
+	}
+}
+
 [numthreads(DIRT_THREADGROUP_SIZE, DIRT_THREADGROUP_SIZE, 1)]
 void MainWaterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
@@ -778,9 +819,13 @@ void MainWaterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float4 S = DirtState(P);
 	float4 W = DirtPondIn.Load(int3(P, 0));
 	float Pond = W.x;
-	float Sed = W.y;                  // solid cm of dirt suspended in this cell's water
+	uint SedC = DirtSedDecode(W.y);   // dirt suspended in this cell's water: a count of DIRT_SED_QUANTUM_CM
 	const float PondBefore = Pond;
-	float SedIn = 0.0f;
+	precise float LeakR0 = S.r;
+	const uint LeakSedC0 = SedC;
+	uint LeakDetachC = 0u;
+	uint LeakLandedC = 0u;
+	uint SedInC = 0u;
 	float MaxBedDropCm = 0.0f;        // steepest fall of the BED toward a neighbour the water flows to
 
 	// 1. run-off
@@ -800,18 +845,22 @@ void MainWaterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			ComputePondOutflow(Q, OutQ, ScaleQ);
 			const float In = OutQ[i ^ 1] * ScaleQ;
 			Pond += In;
-			// The dirt in that water comes along with it, in proportion.
-			const float2 QW = DirtPondIn.Load(int3(Q, 0)).xy;
-			SedIn += (QW.x > 1e-5f) ? QW.y * min(In / QW.x, 1.0f) : 0.0f;
+			// The dirt in that water comes along with it, in proportion: the
+			// same integer the neighbour subtracts for this direction.
+			uint TermsQ[4];
+			DirtSedTerms(Q, OutQ, ScaleQ, TermsQ);
+			SedInC += TermsQ[i ^ 1];
 			if (OutP[i] > 0.0f)
 			{
 				MaxBedDropCm = max(MaxBedDropCm, S.a - DirtState(Q).a);
 			}
 		}
 	}
-	const float SedOut = (PondBefore > 1e-5f) ? Sed * min(Moved / PondBefore, 1.0f) : 0.0f;
+	uint TermsP[4];
+	DirtSedTerms(P, OutP, ScaleP, TermsP);
+	const uint SedOutC = TermsP[0] + TermsP[1] + TermsP[2] + TermsP[3];
 	Pond = max(Pond - Moved, 0.0f);
-	Sed = max(Sed - SedOut, 0.0f) + SedIn;
+	SedC = SedC - SedOutC + SedInC;
 
 	// 2. rain, and anything poured from a truck; and standing water evaporates at
 	//    the potential rate (what the wet ground would lose over its wet depth),
@@ -958,7 +1007,15 @@ void MainWaterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	//    what is in the water as "in the run-off". Moves under a floor are
 	//    skipped, as in the slump: float rounding on thousands of tiny ones
 	//    makes dirt.
+	//    The count decides in float what to move and moves it in whole quanta.
+	//    The layer is a 40 cm float whose last place is microns, so it cannot
+	//    take or give an arbitrary amount: it is moved to the nearest float it
+	//    can hold and the count gets exactly the difference (R0 - R1 is exact),
+	//    so the pair is zero-sum to the quantum. precise keeps the compiler
+	//    from folding R0 - (R0 - x) back to x, which it did.
 	float Deposited = 0.0f;
+	uint DepositedC = 0u;
+	float Sed = (float)SedC * DIRT_SED_QUANTUM_CM;
 	if (DirtErosionEnabled != 0)
 	{
 		const float4 SoilR5 = DirtSoilRow(Soil, 5);
@@ -975,12 +1032,22 @@ void MainWaterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			const float Detach = min(min(SoilR5.x * DirtErosionPace * max(TauPa - TauC, 0.0f) * DirtDt, Capacity - Sed), max(S.r, 0.0f));
 			if (Detach >= 1e-4f)
 			{
-				DirtSkinTake(S, W, Detach, Soil);
-				S.r -= Detach;
-				Sed += Detach;
+				const uint WantC = (uint)floor(Detach * DIRT_SED_PER_CM);
+				precise float R0 = S.r;
+				precise float R1 = R0 - (float)WantC * DIRT_SED_QUANTUM_CM;
+				precise float Taken = R0 - R1;
+				const uint TakenC = (uint)floor(Taken * DIRT_SED_PER_CM + 0.5f);
+				if (TakenC > 0u)
+				{
+					DirtSkinTake(S, W, Taken, Soil);
+					S.r = R1;
+					SedC += TakenC;
+					LeakDetachC += TakenC;
+					Sed = (float)SedC * DIRT_SED_QUANTUM_CM;
+				}
 			}
 		}
-		else if (Sed > 0.0f)
+		else if (SedC > 0u)
 		{
 			Deposited = min(Sed - Capacity, Sed * SoilR5.z * DirtDt / max(Pond, 0.05f));
 			if (Deposited < 1e-4f)
@@ -989,21 +1056,59 @@ void MainWaterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			}
 		}
 	}
-	if (Pond <= 1e-4f && Sed > 0.0f)
+	if (Pond <= 1e-4f && SedC > 0u)
 	{
-		Deposited = Sed;                 // the water is gone; whatever it carried is on the ground
+		DepositedC = SedC;               // the water is gone; whatever it carried is on the ground
 	}
-	if (Deposited > 0.0f)
+	else if (Deposited > 0.0f)
 	{
-		// Settled dirt lands loose and soaked on the skin.
-		DirtSkinAdd(S, W, Deposited, 0.05f, 1.0f, Soil);
-		Sed -= Deposited;
+		DepositedC = min((uint)floor(Deposited * DIRT_SED_PER_CM), SedC);
+	}
+	if (DepositedC > 0u)
+	{
+		// Settled dirt lands loose and soaked on the skin. If the column's
+		// rounding would take more quanta than the water holds, the column
+		// stops one float step short; a deposit too small for the column to
+		// register at all stays in the water, and is counted there.
+		precise float R0 = S.r;
+		precise float R1 = R0 + (float)DepositedC * DIRT_SED_QUANTUM_CM;
+		precise float Landed = R1 - R0;
+		uint LandedC = (uint)floor(Landed * DIRT_SED_PER_CM + 0.5f);
+		if (LandedC > SedC)
+		{
+			R1 = asfloat(asuint(R1) - 1u);
+			Landed = R1 - R0;
+			LandedC = (uint)floor(Landed * DIRT_SED_PER_CM + 0.5f);
+		}
+		if (LandedC > 0u && LandedC <= SedC)
+		{
+			DirtSkinAdd(S, W, Landed, 0.05f, 1.0f, Soil);
+			S.r = R1;
+			SedC -= LandedC;
+			LeakLandedC += LandedC;
+		}
 	}
 	DirtSkinSettle(S, W);
 	S.a = DirtSurfaceSkin(S, W, P);
 
+	// The ledger: this cell's own conservation error this step (zero when the
+	// pass is exact), and what it sent minus received (sums to zero over the
+	// grid when transport is symmetric). The audit reads and sums it.
+	{
+		precise float LeakDr = S.r - LeakR0;
+		const int LeakNetC = (int)SedOutC - (int)SedInC;
+		const int LeakCounts = ((int)SedC - (int)LeakSedC0) + LeakNetC;
+		precise float LeakErr = LeakDr + (float)LeakCounts * DIRT_SED_QUANTUM_CM;
+		float4 L = DirtLeakOut[P];
+		L.x += LeakErr;
+		L.y += (float)LeakNetC * DIRT_SED_QUANTUM_CM;
+		L.z += (float)LeakLandedC * DIRT_SED_QUANTUM_CM;
+		L.w += (float)LeakDetachC * DIRT_SED_QUANTUM_CM;
+		DirtLeakOut[P] = L;
+	}
+
 	DirtStateOut[P] = S;
-	DirtPondOut[P] = float4(Pond, max(Sed, 0.0f), W.z, W.w);
+	DirtPondOut[P] = float4(Pond, DirtSedEncode(SedC), W.z, W.w);
 }
 
 #endif // DIRT_WATER_PASS

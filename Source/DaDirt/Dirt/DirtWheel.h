@@ -25,6 +25,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "DirtMud.h"
 #include "DirtWheel.generated.h"
 
 class ADirtBox;
@@ -85,6 +86,10 @@ public:
 	/** Share of the tread area that is block top (the patents: 10-30 %). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tyre")
 	float LandRatio = 0.20f;
+
+	/** Side of a tread block, cm. NOT MEASURED YET: about 2.2 cm on a 110/90-19 rear by eye. Sets how much knob wall the mud between the blocks grips (DirtMud.h). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tyre")
+	float KnobWidthCm = 2.2f;
 
 	/** Inflation pressure, kPa. 12 psi = 83. The carcass carries its load over a patch of about load / pressure. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tyre")
@@ -278,6 +283,7 @@ public:
 	bool bPartSpray = true;
 	bool bPartSplash = true;
 	bool bPartPlough = true;
+	bool bPartMud = true;
 
 	/** Test-rig mode: the wheel cannot translate, only spin. Burnouts on a stand. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Roost")
@@ -330,6 +336,17 @@ public:
 	double OdometerM = 0.0;
 	double RoostLitresTotal = 0.0;    // solid litres thrown
 
+	// --- mud on the tyre (docs/SoilPhysics.md 6c, DirtMud.h) ---------------------------
+	/** The wheel's running estimate of its mud. The Dirtbox's ledger holds the dirt; this decides what to ask for and what the mud does to the wheel. */
+	DirtMud::FMudOnTyre Mud;
+	double MudPickedLitresTotal = 0.0;   // solid litres lifted off the ground into the tread
+	double MudFlungLitresTotal = 0.0;    // solid litres thrown off as clods
+
+	/** The tread as the mud model sees it, from the tyre above. */
+	DirtMud::FTread MudTread() const;
+	/** This tyre's slot in the Dirtbox's mud ledger, or -1. */
+	int32 GetTyreSlot() const { return TyreSlot; }
+
 private:
 	void Step(float Dt);
 	void UpdateVisuals(float Dt);
@@ -381,6 +398,22 @@ private:
 	bool bWasOnGround = false;
 	float FallSpeedMps = 0.0f;        // downward speed on the last airborne substep, for the impact
 	float SinceImpactS = 100.0f;      // a tyre re-landing in its own fresh crater is not a second landing
+
+	// Mud: the tyre's ledger slot, the world it belongs to, and what the
+	// substeps have asked for since the last frame's requests went out.
+	int32 TyreSlot = -1;
+	int32 MudWorldSerial = 0;
+	float MudPickCm3 = 0.0f;
+	float MudFlingCm3 = 0.0f;
+	float MudFlingSaturation = 0.0f;
+	float MudClodDiameterM = 0.02f;
+	FVector2D MudPickAtCm = FVector2D::ZeroVector;
+	float MudPickRadiusCm = 5.0f;
+	float MudPickLayerCm = 0.0f;      // solid cm of layer under the contact: the most the scoop can find
+	/** Send what the substeps asked for to the Dirtbox, or put it back if it has no room this step. */
+	void FlushMud();
+	/** Throw everything the tyre carries, where it is: the wheel is going away. */
+	void ShedAllMud();
 
 	bool bOrbit = false;
 	FVector2D OrbitCentreM = FVector2D::ZeroVector;

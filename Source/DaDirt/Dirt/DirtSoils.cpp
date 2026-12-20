@@ -25,6 +25,7 @@ void FDirtSoil::Presets(TArray<FDirtSoil>& Out)
 		S.ShearModulusLooseM = 0.015f; S.ShearModulusDenseM = 0.025f;
 		S.SaturationStiffnessLoss = 0.5f;
 		S.ErodibilityCmPerSecPa = 0.010f; S.CriticalShearPa = 0.5f; S.SettlingCmPerSec = 3.0f; S.TransportPerPa = 0.002f;
+		S.PlasticLimit = 0.0f; S.LiquidLimit = 0.0f; S.ClayFraction = 0.03f;     // non-plastic: clean sand never sticks
 		Out.Add(S);
 	}
 	// 1. Loam: the classic track dirt. The defaults, measured in sections 9b-9k.
@@ -50,6 +51,7 @@ void FDirtSoil::Presets(TArray<FDirtSoil>& Out)
 		S.ShearModulusLooseM = 0.03f; S.ShearModulusDenseM = 0.05f;
 		S.SaturationStiffnessLoss = 0.85f;
 		S.ErodibilityCmPerSecPa = 0.006f; S.CriticalShearPa = 2.0f; S.SettlingCmPerSec = 0.1f; S.TransportPerPa = 0.004f;
+		S.PlasticLimit = 0.26f; S.LiquidLimit = 0.38f; S.ClayFraction = 0.18f;   // organic silt loam: organics raise both limits
 		Out.Add(S);
 	}
 	// 3. American Southwest: decomposed granite, angular sand and grit, dries in minutes, a dust storm.
@@ -69,6 +71,7 @@ void FDirtSoil::Presets(TArray<FDirtSoil>& Out)
 		S.ShearModulusLooseM = 0.015f; S.ShearModulusDenseM = 0.03f;
 		S.SaturationStiffnessLoss = 0.55f;
 		S.ErodibilityCmPerSecPa = 0.008f; S.CriticalShearPa = 1.0f; S.SettlingCmPerSec = 4.0f; S.TransportPerPa = 0.002f;
+		S.PlasticLimit = 0.19f; S.LiquidLimit = 0.22f; S.ClayFraction = 0.05f;   // silty sand (SM): plasticity index under 4
 		Out.Add(S);
 	}
 	// 4. Hardpack clay / caliche: the Southwest's cemented base and any blue-groove line.
@@ -88,6 +91,7 @@ void FDirtSoil::Presets(TArray<FDirtSoil>& Out)
 		S.ShearModulusLooseM = 0.04f; S.ShearModulusDenseM = 0.06f;
 		S.SaturationStiffnessLoss = 0.9f;
 		S.ErodibilityCmPerSecPa = 0.003f; S.CriticalShearPa = 8.0f; S.SettlingCmPerSec = 0.02f; S.TransportPerPa = 0.005f;
+		S.PlasticLimit = 0.20f; S.LiquidLimit = 0.35f; S.ClayFraction = 0.35f;   // lean clay (CL)
 		Out.Add(S);
 	}
 }

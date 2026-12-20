@@ -38,7 +38,9 @@ namespace
 	constexpr float SampleStepM       = 0.35f;   // centre-line sampling
 	constexpr float StampStepM        = 2.0f;    // segment spacing for the distance field
 
-	float TanDeg(float Deg)
+	// Not "TanDeg": DirtTestbed.cpp has one (clamped at 0.1 deg, this one at 1),
+	// and a unity build puts both files' anonymous namespaces in one unit.
+	float TrackTanDeg(float Deg)
 	{
 		return FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(Deg, 1.0f, 89.0f)));
 	}
@@ -373,17 +375,17 @@ float FDirtTrack::FeatureProfile(const FDirtTrackFeature& F, float IntoS, float 
 
 	case EDirtTrackFeature::Tabletop:
 	{
-		const float UpRun = H / TanDeg(F.FaceAngleDeg);
-		const float DownRun = H / TanDeg(20.0f);
+		const float UpRun = H / TrackTanDeg(F.FaceAngleDeg);
+		const float DownRun = H / TrackTanDeg(20.0f);
 		const float Table = FMath::Max(F.LengthM - UpRun - DownRun, 2.0f);
 
 		if (IntoS <= UpRun)
 		{
-			Z = IntoS * TanDeg(F.FaceAngleDeg);
+			Z = IntoS * TrackTanDeg(F.FaceAngleDeg);
 			if (F.LipRoundM > 0.0f && IntoS > UpRun - F.LipRoundM)
 			{
 				const float T = (IntoS - (UpRun - F.LipRoundM)) / F.LipRoundM;
-				Z -= 0.5f * F.LipRoundM * TanDeg(F.FaceAngleDeg) * T * T;
+				Z -= 0.5f * F.LipRoundM * TrackTanDeg(F.FaceAngleDeg) * T * T;
 			}
 		}
 		else if (IntoS <= UpRun + Table)
@@ -392,7 +394,7 @@ float FDirtTrack::FeatureProfile(const FDirtTrackFeature& F, float IntoS, float 
 		}
 		else
 		{
-			Z = FMath::Max(0.0f, H - (IntoS - UpRun - Table) * TanDeg(20.0f));
+			Z = FMath::Max(0.0f, H - (IntoS - UpRun - Table) * TrackTanDeg(20.0f));
 		}
 		break;
 	}
@@ -403,10 +405,10 @@ float FDirtTrack::FeatureProfile(const FDirtTrackFeature& F, float IntoS, float 
 		// Take-off, gap, (mound, gap for a triple), landing. The take-off has a
 		// steep 45 deg back; the landing has a steep face toward the gap and a long
 		// shallow runout, which is what riders actually come down on.
-		const float UpRun = H / TanDeg(F.FaceAngleDeg);
-		const float BackRun = H / TanDeg(45.0f);
-		const float LandFace = H / TanDeg(38.0f);
-		const float LandOut = H / TanDeg(14.0f);
+		const float UpRun = H / TrackTanDeg(F.FaceAngleDeg);
+		const float BackRun = H / TrackTanDeg(45.0f);
+		const float LandFace = H / TrackTanDeg(38.0f);
+		const float LandOut = H / TrackTanDeg(14.0f);
 
 		const auto Wedge = [](float D, float FrontRun, float BackRunIn, float Peak, float Lip) -> float
 		{
@@ -431,8 +433,8 @@ float FDirtTrack::FeatureProfile(const FDirtTrackFeature& F, float IntoS, float 
 		{
 			// The middle mound is what makes it a triple rather than a long double.
 			const float MidH = H * 0.45f;
-			Z = FMath::Max(Z, Wedge(IntoS - Cursor, MidH / TanDeg(35.0f), MidH / TanDeg(35.0f), MidH, 0.0f));
-			Cursor += 2.0f * MidH / TanDeg(35.0f) + F.GapM;
+			Z = FMath::Max(Z, Wedge(IntoS - Cursor, MidH / TrackTanDeg(35.0f), MidH / TrackTanDeg(35.0f), MidH, 0.0f));
+			Cursor += 2.0f * MidH / TrackTanDeg(35.0f) + F.GapM;
 		}
 		Z = FMath::Max(Z, Wedge(IntoS - Cursor, LandFace, LandOut, H, 0.0f));
 		break;
@@ -441,9 +443,9 @@ float FDirtTrack::FeatureProfile(const FDirtTrackFeature& F, float IntoS, float 
 	case EDirtTrackFeature::StepUp:
 	{
 		// Steep face onto a plateau, then back down over the rest of the feature.
-		const float UpRun = H / TanDeg(F.FaceAngleDeg);
+		const float UpRun = H / TrackTanDeg(F.FaceAngleDeg);
 		const float Plateau = FMath::Max(F.LengthM * 0.35f, 4.0f);
-		if (IntoS <= UpRun)            Z = IntoS * TanDeg(F.FaceAngleDeg);
+		if (IntoS <= UpRun)            Z = IntoS * TrackTanDeg(F.FaceAngleDeg);
 		else if (IntoS <= UpRun + Plateau) Z = H;
 		else                           Z = FMath::Max(0.0f, H * (1.0f - (IntoS - UpRun - Plateau)
 										   / FMath::Max(F.LengthM - UpRun - Plateau, 1.0f)));
@@ -460,7 +462,7 @@ float FDirtTrack::FeatureProfile(const FDirtTrackFeature& F, float IntoS, float 
 		}
 		else
 		{
-			Z = FMath::Max(0.0f, H - (IntoS - DropAt) * TanDeg(F.FaceAngleDeg));
+			Z = FMath::Max(0.0f, H - (IntoS - DropAt) * TrackTanDeg(F.FaceAngleDeg));
 		}
 		break;
 	}

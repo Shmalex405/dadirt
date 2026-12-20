@@ -3,6 +3,7 @@
 
 #include "CoreMinimal.h"
 #include "DirtSimulation.h"
+#include "DirtMud.h"
 #include "DirtSimTypes.generated.h"
 
 /** What a deformation stroke does to the dirt. Values must match DirtSim.usf. */
@@ -174,6 +175,18 @@ struct FDirtSoil
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soil") float SettlingCmPerSec = 0.5f;
 	/** Volume fraction of sediment the water can carry per Pa of shear: its transport capacity. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soil") float TransportPerPa = 0.003f;
+
+	// --- consistency (section 6c): the Atterberg limits, what makes mud stick ---------
+	// Gravimetric water content (mass of water / mass of solids) as a fraction.
+	// Plastic limit equal to the liquid limit means non-plastic: a clean sand
+	// never sticks. Read on the CPU only (the tyre's mud): no shader needs them,
+	// so they are not in the rows until one does.
+	/** Water content at which the soil stops crumbling and starts to roll into threads (Atterberg's plastic limit). Loam 0.19. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soil", meta = (ClampMin = "0", ClampMax = "1.5")) float PlasticLimit = 0.19f;
+	/** Water content at which it starts to flow (Casagrande's liquid limit): undrained strength about 1.7 kPa. Loam 0.30. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soil", meta = (ClampMin = "0", ClampMax = "2")) float LiquidLimit = 0.30f;
+	/** Clay-size fraction (< 2 um) of the solids. Sets how hard the soil grips tyre rubber at its liquid limit. Loam 0.20. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soil", meta = (ClampMin = "0", ClampMax = "1")) float ClayFraction = 0.20f;
 
 	/** The five float4 rows the shaders read. Out must hold DirtSim::SoilRows entries. */
 	void ToRows(FVector4f* Out) const
@@ -696,6 +709,24 @@ inline float DirtSolidCm(float BulkCm, float Compaction, const FDirtSoil& Soil, 
 		: S.CompactionDepthCm * SkinFrac + (BulkCm - S.CompactionDepthCm) * DeepFrac;
 }
 
+// Suspended sediment (the pond texture's y channel) is an integer count of
+// DirtSedQuantumCm kept as raw bits in the float channel, offset so the
+// pattern is always a normal float and 0.0f reads as none. MIRRORED from
+// DirtCommon.ush (DirtSedDecode); the reason is written there.
+constexpr double DirtSedQuantumCm = 1.0 / 16777216.0;
+
+inline uint32 DirtSedDecode(float Bits)
+{
+	uint32 B = 0;
+	FMemory::Memcpy(&B, &Bits, sizeof(B));
+	return (B >= 0x40000000u) ? B - 0x40000000u : 0u;
+}
+
+inline double DirtSedCm(float Bits)
+{
+	return static_cast<double>(DirtSedDecode(Bits)) * DirtSedQuantumCm;
+}
+
 /** The base under the skin, packed into one float of the pond texture. Mirrors DirtPackBase / DirtUnpackBase in DirtCommon.ush. */
 inline float DirtPackBase(float Compaction, float Moisture)
 {
@@ -725,4 +756,26 @@ inline float DirtPackingEfficiency(float Moisture, const FDirtSoil& Soil)
 	const float Hump = FMath::SmoothStep(Opt - 0.75f, Opt + 0.15f, M);
 	const float Mud = 1.0f - FMath::SmoothStep(Opt + 0.3f, 1.0f, M);
 	return (0.35f + 0.65f * Hump) * Mud;
+}
+
+/**
+ * Peak normal adhesion of the soil to tyre rubber, kPa, at its liquid limit:
+ * 18.2 kPa for a silt with 16 % clay up to 34.5 kPa for a 50 % clay, straight
+ * between (rubber pull-off tests, Coatings 15 (2025) 375; docs/SoilPhysics.md
+ * 6c). Extrapolated below 16 % clay, where only the plastic soils it applies
+ * to (a low-plasticity granite) reach.
+ */
+inline float DirtRubberAdhesionPeakKPa(const FDirtSoil& Soil)
+{
+	return FMath::Max(18.2f + (34.5f - 18.2f) * (Soil.ClayFraction - 0.1587f) / (0.4952f - 0.1587f), 0.0f);
+}
+
+/** The soil as the mud model needs it (DirtMud.h). */
+inline DirtMud::FSoil DirtMudSoil(const FDirtSoil& Soil)
+{
+	DirtMud::FSoil M;
+	M.PlasticLimit = Soil.PlasticLimit;
+	M.LiquidLimit = Soil.LiquidLimit;
+	M.PeakAdhesionKPa = DirtRubberAdhesionPeakKPa(Soil);
+	return M;
 }

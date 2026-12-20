@@ -219,11 +219,15 @@ velocity** (Stokes: sand a few cm/s, silt 0.1, clay 0.02, which is why clay
 water stays brown). Water that goes, by soaking in or drying, drops all of it.
 
 The simulator keeps the suspended dirt as a second channel of the pond
-texture, solid centimetres beside the water's depth. In the water pass the
+texture, beside the water's depth: not a float of centimetres but an integer
+count of 2⁻²⁴ cm (0.06 µm) carried as raw bits, because a float store lost a
+litre a minute under a storm to rounding (section 9p). In the water pass the
 run-off between cells carries sediment with it in proportion to the water
-moved; then each cell computes τ from its pond depth and the steepest fall of
-its water surface, detaches from the layer up to capacity, or drops the excess,
-and dried cells drop everything. Settled dirt lands loose and soaked, taking
+moved, as whole counts that are the same integer at both ends of every
+hand-off; then each cell computes τ from its pond depth and the steepest fall
+of its water surface, detaches from the layer up to capacity, or drops the
+excess, and dried cells drop everything. The layer is a float, so it is moved
+to the nearest float it can hold and the count takes exactly the difference. Settled dirt lands loose and soaked, taking
 the surface over by the deposit fold's skin rule. Every centimetre detached
 leaves the layer and every centimetre dropped returns to it, so the audit adds
 a column, *in the run-off*, and the total still books to the baseline. The four
@@ -468,6 +472,110 @@ inertia is 0.8 m r²: tyre, tube and rim sit at the radius.
 over the land ratio) as what actually bears on the soil, which Bekker's
 gross-patch pressure understates; the carcass's share of the load beyond the
 air; rubber hardness; a tyre mesh that is not a cylinder.
+
+---
+
+**6c. Mud on the tyre (2026-12-20).** Alex's list: mud on the tyre. Wet soil
+packs between the knobs, rides round on the wheel, dries there and is flung
+off; a tyre in sticky mud becomes a heavy slick. The model is plain C++ in
+`Source/DaDirt/Dirt/DirtMud.h`, with no Unreal types, so the test wheel and the
+bike's own wheel (Source/BikeLab) call the same code with plain numbers and own
+the state. The dirt it moves goes through the Dirtbox like any other dirt.
+
+*Consistency: the Atterberg limits.* How a fine soil behaves at a water
+content is set by where that content sits between two measured limits: the
+plastic limit w_P (it stops crumbling and rolls into threads) and the liquid
+limit w_L (it starts to flow). The liquidity index I_L = (w − w_P) / (w_L − w_P)
+is 0 at the first and 1 at the second, and the undrained strength follows it:
+
+    s_u = 170 kPa · exp(−4.6 I_L)        (170 kPa at w_P, 1.7 kPa at w_L; Wood 1990)
+
+The simulator carries moisture as saturation S, so the water content of a cell
+is w = S · e / G_s with e = n / (1 − n) its void ratio and G_s = 2.65. That
+makes packing matter: loose loam (n 0.48) saturated is at w = 35 %, above its
+liquid limit, a slurry; packed loam (n 0.34) saturated is at 19 %, its plastic
+limit, stiff. Mud is loose dirt with water in it, which is what it is on a track.
+
+*Sticking: adhesion to rubber.* Pull-off tests of tyre rubber on six soils
+(Coatings 15 (2025) 375: a 44 mm rubber disc pressed on the soil under 500 g for
+30 s, then pulled) found adhesion very low below the plastic limit, peaking at
+the liquid limit, and falling past it. The peak rises with clay: 18.2 kPa at
+16 % clay to 34.5 kPa at 50 % clay. The simulator takes that straight line for
+the peak (`DirtRubberAdhesionPeakKPa`), a linear rise from nothing at I_L = 0 to
+the peak at I_L = 1, and past the liquid limit a linear fall to nothing a whole
+plasticity index on. **That fall is assumed**: the paper says only that it
+decreases. A non-plastic soil (w_L ≤ w_P: clean sand) never sticks.
+
+*Picking up: the weakest plane.* Where the knobs press soil into the voids
+between them and lift off, the soil parts at its weakest plane. If it is weaker
+in itself than its grip on the rubber, it tears inside itself and the void keeps
+what was pressed in; the share kept is 1 − s_u / adhesion. Loam: nothing below
+S ≈ 0.73 loose (I_L ≈ 0.58, where s_u and adhesion cross: Atterberg's "sticky
+limit" comes out of the two curves rather than being set), a third at S 0.75,
+nine tenths at the liquid limit. The tread that rolls through the patch each
+substep (contact width × ω r dt) fills its empty voids to the depth the tyre is
+sunk, at that share. Mud gathering on mud once the voids are full (a tyre
+ballooning in heavy clay) is **not modelled**: nothing measured says where fresh
+mud parts from mud, and a guessed law snowballed to 15 kg in a check.
+
+*Holding on, and letting go.* What holds the mud is the weaker of its grip on
+the rubber and its own strength, H = min(adhesion, s_u), both at the mud's own
+water content. What pulls it off is the wheel: (ω² r + g) times its mass. A plug
+in a void grips the void floor and, as deep as it goes, the knob walls round it
+(4 L / k of wall per unit tread per metre of depth, for square blocks of side k at
+land ratio L), so it lets go when
+
+    (1 − L) ρ t (ω² r + g) > H ((1 − L) + (4 L / k) t),
+
+and a coat over the knob tops when ρ t (ω² r + g) > H. Past the balance the
+excess goes within a turn of the wheel, as clods a void's size (the gap between
+blocks across, as deep as the mud). Damp loam (I_L ≈ 0.65, H ≈ 9 kPa) packs the
+voids solid and keeps them past 10 m/s; soaked loam (I_L 1.4, H 0.2 kPa) is
+picked up and slung off as fast as it comes, a continuous spray, and keeps
+about half the voids at any speed. Riding faster cleans a tyre, as riders know.
+
+*Drying.* The mud on a tyre is an open wet surface: it loses water as fast as a
+puddle does in the water pass (EvapPerSec × WetDepthCm × 0.45, the game pace)
+times the soil's drying rate, spread over the tread. As it dries its I_L falls:
+its own strength rises and its grip on the rubber falls, so the hold H first
+rises (tacky mud packed hard in the tread) and then falls toward the plastic
+limit, where it would come off as dry flakes.
+
+*What it does to the wheel.* (a) Mass: grains and pore water, added to the load
+on the ground and, at its centroid's radius, to the wheel's inertia: a muddy
+wheel spins up slower. (b) The knobs stand only as proud of the mud as it lets
+them: the effective knob height replaces the knob height where the wheel reads
+the skin, where standing water floods the tread (a clogged tyre hydroplanes
+sooner) and in the sideways shear depth (a slick builds no berm). (c) The clods
+are parcels, thrown from three points round the free part of the tyre with the
+tread's own velocity there, ω × r, on top of the hub's.
+
+*The books.* A tyre's mud is a GPU ledger (`DirtTyreMud.usf`), a texel per tyre
+holding an integer count of 1/65536 cm³, like the suspended sediment. A pick-up
+is a scoop and a credit of what it took less its shortfall; a fling is a draw of
+as much as the tyre holds up to the request and the parcels that carry exactly
+that. The audit counts the ledger "on the tyres" and lists each wheel's estimate
+beside it. A wheel that goes away throws what it carries first.
+
+| | sand | loam | pnw | granite | clay |
+|---|---|---|---|---|---|
+| plastic limit w_P | non-plastic | 0.19 | 0.26 | 0.19 | 0.20 |
+| liquid limit w_L | non-plastic | 0.30 | 0.38 | 0.22 | 0.35 |
+| clay fraction | 0.03 | 0.20 | 0.18 | 0.05 | 0.35 |
+| peak adhesion to rubber, kPa | — | 20.2 | 19.2 | 12.9 | 27.5 |
+| saturation at which it starts to stick, loose | never | 0.73 | 0.81 | 0.77 | 0.91 |
+
+Loam is the Coatings paper's silt (16 % clay, w_P 19.6 %, w_L 29.0 %) moved to
+20 % clay; clay is its silty clays (32–37 % clay, w_L 35–37 %), a lean clay (CL).
+**pnw and granite are class estimates, not measurements**: an organic silt loam
+(organics raise both limits) and a silty sand with a plasticity index under 4
+(the USCS chart). The Web Soil Survey's engineering tables for Clark County, WA
+and for a Southern California decomposed granite would replace them. The block
+side k = 2.2 cm is **not measured** either.
+
+**Not yet.** Mud on mud (ballooning); mud wiped back onto drier ground by the
+contact; the tread flexing open as it leaves the patch, which real tyres rely
+on to clean; air speed raising the drying rate; mud on the rest of the bike.
 
 ## 7. Individual particles: when dirt stops being a surface
 
@@ -1052,10 +1160,10 @@ corner; at a third throttle the rigid wheel still flies 3.4 m off the first
 jump it meets, lands at 34 g and buries itself, and while the wheel is on the
 track the audit moves by ±100 cm³ at the window slides that follow it (slides
 without a wheel, in track and testbed mode alike, audit at exactly zero, and
-the same wheel on the testbed with the window following it audits clean). The
-fault is in what the wheel's strokes, craters or parcels do at a slide on the
-tiled track; it is logged in the roadmap and the track numbers are not quoted
-until it is fixed.
+the same wheel on the testbed with the window following it audits clean).
+*Fixed (section 9p):* it was not the wheel at all but the window's size going
+through float metres, which only `DaDirt.Focus follow` did; the same laps now
+audit at −0.05 cm³ (`Tools/DirtboxTrackSlide.txt`).
 
 **The hills again (`Tools/DirtboxHills.txt`).** Every shape again with the real tyre, the round contact
 and the strips. Dome: climbs at 7.4 m/s, crests at 11.8 and flies 3 m off the
@@ -1116,8 +1224,149 @@ wall shears to 68 cm as before and the damp wall stands; the soaked block now
 runs out at 23–29° after 6 s where 9b had 16°, because its surface is held
 saturated by capillary supply from the base rather than read over the whole
 wet depth, and the run-out is slower for it; the cone is unchanged at 32°.
-Drift −1.8 cm³. The crust section itself carries a −75 cm³ dip from the
-ponded, eroding pad that the flood fault in the roadmap describes.
+Drift −1.8 cm³. The crust section itself carried a −75 cm³ dip from the
+ponded, eroding pad (the flood fault); since the sediment became an integer
+count it reads −0.30 cm³ (section 9p).
+
+## 9p. The leak hunt: three faults with an address (2026-09-27, measured 2026-12-20)
+
+The roadmap carried two known faults: under a flood the audit lost dirt while
+the sediment settled, and with the wheel on the track the audit moved at every
+window slide. Both were float arithmetic doing the same thing the same way
+thousands of times, and a third fault turned up on the way that the audit could
+not see at all. The tools that found them stay: `DaDirt.TileCheck` (every
+window tile against a fresh build, and with `DaDirt.KeepPristine 1` against its
+first build, cell by cell), `DaDirt.Probe` printing a cell's raw bits, and the
+water pass's own ledger in the audit.
+
+**The flood: sediment as a float.** The dirt carried by run-off was a float of
+centimetres in the pond texture. Every step every wet cell added and subtracted
+tiny amounts to it, and a float rounds the same way for the same numbers: in
+one puddle, thousands of times, all in one direction. Under 8 s of 60 mm/min
+over the whole box the audit read −83 cm³ at 4 s, −948 cm³ at 30 s and
+−3,395 cm³ at 80 s. Now the sediment is an integer count of 2⁻²⁴ cm kept as raw
+bits (`DirtSedEncode` / `DirtSedDecode`), and integers add exactly. The share a
+cell sends each neighbour is computed by one function (`DirtSedTerms`) that the
+sender and the receiver evaluate on the same texel, marked `precise` so the
+compiler cannot contract one copy differently from the other: the same integer
+at both ends. Where the count meets the 40 cm float layer (detaching, settling)
+the layer is moved to the nearest float it can hold and the count takes exactly
+R0 − R1, which is exact; `precise` again, because the compiler folded
+R0 − (R0 − x) back to x and the compensation vanished. The water pass keeps a
+per-cell ledger of its own error (`DirtLeakOut`), and the audit sums it as
+"water pass ledger": in-cell and transport must both read 0.00 cm³, and do.
+The same storm now reads −0.16 cm³ after 80 s.
+
+**The track: a size that went through metres.** `DaDirt.Focus follow` took
+the window's size as `RegionSizeCm() * 0.01f` and handed back `× 100`: 51.2 m
+became 5119.9995 cm, a texel area one part in six million smaller. Every cubic
+metre in the window then audited short by that, every tile harvested or built
+in that state was booked at the wrong scale, and the builders sampled a grid a
+hair off, so a cell on a feature's edge could flip. The first slide with the
+wheel on the track read −66.7 cm³. The size now stays in centimetres, and
+`SetSimRegion` keeps the size it has when the new one is within a hair.
+`Tools/DirtboxTrackSlide.txt` (recovered from the 27 September run) laps the
+track with the window following, a part of the wheel's mark at a time.
+
+**The flush: dirt that moved a tile and kept the books.** Before a slide,
+parcels over ground that is leaving land at once (`MainParcelFlushCS`). The
+origin bound to that pass is already the slid window's, and `ParcelCell`
+clamps to the window, so every parcel over leaving ground looked as if it sat
+on the window's edge and was landed there, up to a tile from where it fell.
+8 L thrown over tile (6, 3) came down in tile (5, 3): `DaDirt.TileCheck` read
++8,000 cm³ in one and −8,000 in the other, and the audit read zero, because
+the dirt had only moved. The pass now judges by the unclamped texel and lands
+the parcel where it really is. `Tools/DirtboxPersist.txt` section 5 throws
+over a leaving tile and slides while the dirt is in the air; TileCheck lists
+nothing for the tile it came from.
+
+Also: the audit counts the parcels in the air with `DaDirt.Parcels 0` too
+(switching the system off freezes them; it does not make them stop being dirt).
+
+**The whole suite, 2026-12-20.** Every `Tools/Dirtbox*.txt` in the list, worst
+drift over every audit in the script:
+
+| script | worst drift | | script | worst drift |
+|---|---|---|---|---|
+| Solid | −7.87 cm³ | | Water | −0.83 cm³ |
+| Soil | −1.66 cm³ | | WaterGrip | −0.42 cm³ |
+| Sandcastle | −8.98 cm³ | | Soils | −0.03 cm³ |
+| Parcels | −1.22 cm³ | | Erosion | +3.87 cm³ |
+| Terra | +0.35 cm³ | | Leak | −6.19 cm³ |
+| Wheel | −0.32 cm³ | | Hills | +0.21 cm³ |
+| Plough | −0.02 cm³ | | Impact | +0.09 cm³ |
+| Persist | +0.12 cm³ | | Corner | −0.08 cm³ |
+| Crust | −0.30 cm³ | | Perf | (no audit) |
+
+What is left is the float floor of the hand tools, and it is a floor, not a
+leak: it appears at one stroke and does not grow. The 40 digs of
+`DaDirt.Test conserve` (in Solid and Leak) leave −6 to −8 cm³, about 0.2 cm³ a
+stroke; the sandcastle's walls −9 cm³; the erosion test's 1.2 m mound,
+about 11 m³ raised in one stroke, +3.66 cm³ (3 × 10⁻⁷) before any water falls,
+and the rain then moves it by a quarter of a cm³. The Crust test's −75 cm³ dip
+under the flood is −0.30 cm³.
+
+
+## 9q. Mud on the tyre measured (2026-12-20)
+
+`Tools/DirtboxMud.txt`, on the loam pad at 3.9 cm cells: lanes loosened and
+wetted with `DaDirt.Wet`, a dab every 1.5 m (the dabs overlap, so even the
+"wet" lane is near saturation at its centre line), and the wheel driven through
+each. The ground's liquidity index is what the wheel read just ahead of its
+patch.
+
+| run | ground I_L | on the tyre | knobs proud | held by | picked / flung |
+|---|---|---|---|---|---|
+| dry loam, 0.5 throttle | below 0 | 0 | 19.0 mm | — | 0 / 0 |
+| soaked loam, anchored burnout at 13–15 m/s | 1.4 | 1.4–3.2 kg | 9.5–14.7 mm | 0.2–0.3 kPa | 13.6 / 13.1 L in 2.5 s |
+| soaked loam, rolling at half throttle | 0.9–1.0 | 5.4 kg at 3.4 m/s, 4.1 kg stopped | 2.8 → 6.6 mm | 1.4–2.8 kPa | 8.2 / 6.9 L |
+| wet loam, rolling out to 9 m/s | 0.81 | 5.9 kg | 0.9 mm | 3.7–4.7 kPa | 1.74 / 0.09 L |
+| soaked clay, rolling out to 8 m/s | 0.61–0.66 | 3.4 kg | 8.3 mm | 8–12 kPa | 1.04 / 0 L |
+| that clay mud parked, drying at ×20 for 6 s | down to −1.7 | 3.4 kg → 5 g | — | 0 | it falls off |
+| soaked sand | non-plastic | 0 | 19.0 mm | — | 0 / 0 |
+
+The order is the one riders know. Slop (soaked loam past its liquid limit) is
+picked up as fast as anything and slung off as fast: a burnout in it is a mud
+roost of 5 L a second while the tyre itself never carries more than 3 kg. Mud
+at the sticky end of plastic (wet loam, I_L 0.8) packs the tread nearly solid,
+5.9 kg with the knobs 0.9 mm proud, and holds it at 9 m/s on dry ground: a
+slick. Clay grips hardest (8–12 kPa) and keeps everything it takes at 8 m/s.
+Dried past its plastic limit, mud lets go of the rubber and falls off. Sand
+never sticks. The stuck wheel in the soaked lane is the soil too: sinking 6–9
+cm at half throttle it spins in its own hole, and the burnout figures are that.
+
+What the mud does to the wheel, by the numbers: 5.9 kg at a 0.33 m radius is
+0.64 kg m² on top of the wheel's own 1.08 (0.8 × 11.7 kg × 0.34²), so a
+clogged rear spins up 60 % slower for the same torque; and the 5.9 kg is on
+the ground under the tyre too.
+
+**The books.** Drift over the whole script: 0.06 cm³ or less, with up to
+1.7 L of solids riding on the tyre and 13 L through it in a burnout. At rest
+the ledger and the wheel's estimate agree to the hundredth of a cm³ (1203.44
+and 1203.44; 1676.46 and 1676.46); while the wheel moves the estimate leads by
+the frame in flight, the last requests queued for the next step (3 % in the
+burnout). A wheel replaced while carrying 1.2 L throws it off as it goes and
+the ledger is empty for the new one.
+
+**The other wheel tests, re-run with mud on.** Where nothing is wet and loose
+the tyre stays clean (0.00 L picked up in Wheel, Plough, Hills, Impact, Leak
+and Corner), adds 0 kg and leaves the knobs at their height, and the numbers
+move only by a run's own scatter: two runs of `Tools/DirtboxPlough.txt` on the
+same build differ by up to 4.8 cm at the shoved pile, as much as before and
+after the mud do (the scripts wait in real seconds and the wheel's substeps
+follow the frame clock, so no two runs are the same step for step). Three
+tests now meet mud, which is the soil being right: Terra's mud section picks
+up 0.06 L; the WaterGrip puddle runs leave carrying 1.2–2.7 kg off the loose
+spoil round the basin, with grip, drag and lift in the water as in 9k (grip
+0.31, lift about 320 N at 8 m/s); and Crust's burnout on watered ground lifts
+5.8 L and flings 5.0 L with about 3 kg on the tyre, its roost within scatter
+(3.6 against 4.2 L). Drift over all of them: 0.64 cm³ or less, and the
+conserve test's −6.19 cm³ of 9p.
+
+**Not yet**, beyond 6c's list: the effective knob height only matters where
+the ground is layered (it decides how much of the skin the tyre reads), so on
+uniform mud a slick grips like a knobby; the grouser thrust of knob faces in
+soft ground is not modelled at all, and that is where clogging costs real drive.
 
 ## 10. Implementation plan
 

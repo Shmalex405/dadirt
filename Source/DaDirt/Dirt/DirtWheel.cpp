@@ -51,17 +51,28 @@ void ADirtWheel::BeginPlay()
 		const int32 Texels = FMath::Clamp(FMath::CeilToInt(RadiusM * CmPerM * 16.0f / B->GetTexelSizeCm()), 24, 160);
 		WindowId = B->CreateHeightWindow(Texels);
 		B->SetHeightWindowCentre(WindowId, FVector2D(GetActorLocation()));
+		TyreSlot = B->AcquireTyreSlot();
+		MudWorldSerial = B->GetWorldSerial();
+		if (TyreSlot < 0)
+		{
+			UE_LOG(LogDirtWheel, Warning, TEXT("Every tyre mud ledger is taken: this wheel stays clean."));
+		}
 	}
 	else
 	{
 		UE_LOG(LogDirtWheel, Warning, TEXT("No Dirtbox: the wheel has nothing to drive on."));
 	}
+	Mud.Clear();
+	DirtMud::Derive(MudTread(), Mud);
 }
 
 void ADirtWheel::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	if (ADirtBox* B = Box.Get())
 	{
+		ShedAllMud();
+		B->ReleaseTyreSlot(TyreSlot);
+		TyreSlot = -1;
 		B->ReleaseHeightWindow(WindowId);
 	}
 	Super::EndPlay(EndPlayReason);
@@ -95,12 +106,106 @@ void ADirtWheel::ApplyTyre()
 	{
 		Tyre->SetRelativeScale3D(FVector(RadiusM * 2.0f, RadiusM * 2.0f, SectionWidthM));
 	}
+	DirtMud::Derive(MudTread(), Mud);
 	const float Defl = TyreDeflectionM(MassKg * Gravity);
 	UE_LOG(LogDirtWheel, Log, TEXT("Tyre: %.0f mm outside diameter, section %.0f mm, tread %.0f mm across on a %.0f mm crown radius, knobs %.0f mm, land ratio %.2f, %.0f kPa. ")
 		TEXT("Under %.0f N it deflects %.1f cm (%.0f kN/m), a hard-ground patch %.0f x %.0f mm; wheel %.1f kg."),
 		OuterDiameterM * 1000.0f, SectionWidthM * 1000.0f, TreadHalfWidthM * 2000.0f, CrownRadiusM * 1000.0f, KnobHeightCm * 10.0f, LandRatio, PressureKPa,
 		MassKg * Gravity, Defl * CmPerM, TyreStiffnessNPerM() * 0.001f,
 		2000.0f * FMath::Sqrt(2.0f * RadiusM * Defl), 1000.0f * ContactWidthM(0.0f, Defl), WheelMassKg);
+}
+
+DirtMud::FTread ADirtWheel::MudTread() const
+{
+	DirtMud::FTread T;
+	T.RadiusM = RadiusM;
+	T.TreadWidthM = 2.0f * TreadHalfWidthM;
+	T.KnobHeightM = KnobHeightCm / CmPerM;
+	T.LandRatio = LandRatio;
+	T.KnobWidthM = KnobWidthCm / CmPerM;
+	return T;
+}
+
+void ADirtWheel::FlushMud()
+{
+	ADirtBox* B = Box.Get();
+	if (!B || TyreSlot < 0)
+	{
+		MudPickCm3 = 0.0f;
+		MudFlingCm3 = 0.0f;
+		return;
+	}
+
+	// Lifted off the ground: never more than the layer under the patch holds,
+	// and whatever the ground (or a full step) could not give comes back off
+	// the estimate, so the wheel never carries mud the ledger has not got.
+	// Tiny amounts wait for the next frame rather than round to nothing.
+	if (MudPickCm3 >= 0.05f)
+	{
+		const float Can = FMath::Min(MudPickCm3, B->MaxScoopCm3(MudPickLayerCm, MudPickRadiusCm));
+		float Given = 0.0f;
+		if (Can > 0.0f && B->PickUpOntoTyre(TyreSlot, MudPickAtCm, MudPickRadiusCm, Can))
+		{
+			Given = Can;
+			MudPickedLitresTotal += Can / 1000.0f;
+		}
+		Mud.SolidCm3 = FMath::Max(Mud.SolidCm3 - (MudPickCm3 - Given), 0.0f);
+		MudPickCm3 = 0.0f;
+	}
+
+	// Thrown off: from three points spread round the part of the tyre that is
+	// off the ground (ahead and low, the top, behind and low), each with the
+	// tread's own velocity there, omega x r, on top of the hub's. Mud lets go
+	// wherever the spin beats its grip, which is everywhere off the ground.
+	if (MudFlingCm3 >= 0.05f)
+	{
+		const float HeadingRad = FMath::DegreesToRadians(HeadingDeg);
+		const FVector Fwd(FMath::Cos(HeadingRad), FMath::Sin(HeadingRad), 0.0f);
+		const FVector Up = FVector::UpVector;
+		const FVector Axis = FVector::CrossProduct(Up, Fwd);          // omega > 0 rolls forward
+		const float ReleaseM = RadiusM + Mud.CoatM + 0.5f * MudClodDiameterM;
+		const FVector Hub = GetActorLocation();
+		const float Each = MudFlingCm3 / 3.0f;
+		for (const float AngleDeg : { -30.0f, 90.0f, 210.0f })
+		{
+			const float A = FMath::DegreesToRadians(AngleDeg);
+			const FVector R = Fwd * FMath::Cos(A) + Up * FMath::Sin(A);
+			const FVector TreadVelMps = FVector::CrossProduct(Axis * WheelOmega, R * ReleaseM);
+			const FVector At = Hub + R * (ReleaseM * CmPerM);
+			if (B->FlingFromTyre(TyreSlot, At, (VelocityMps + TreadVelMps) * CmPerM, 20.0f, Each, MudFlingSaturation, MudClodDiameterM * CmPerM))
+			{
+				MudFlungLitresTotal += Each / 1000.0f;
+			}
+			else
+			{
+				Mud.SolidCm3 += Each;           // no room this step: it stays on the tyre
+			}
+		}
+		MudFlingCm3 = 0.0f;
+	}
+	DirtMud::Derive(MudTread(), Mud);
+}
+
+void ADirtWheel::ShedAllMud()
+{
+	ADirtBox* B = Box.Get();
+	if (!B || TyreSlot < 0)
+	{
+		return;
+	}
+	FlushMud();
+	if (Mud.SolidCm3 > 0.0f)
+	{
+		// All of it, as it hangs: the ledger gives what it really holds, up to a
+		// margin over the estimate, and anything past that stays in the books.
+		const FVector Low = GetActorLocation() - FVector(0.0f, 0.0f, RadiusM * 0.5f * CmPerM);
+		if (B->FlingFromTyre(TyreSlot, Low, VelocityMps * CmPerM, 30.0f, Mud.SolidCm3 * 1.1f + 1.0f, Mud.Saturation, MudClodDiameterM * CmPerM))
+		{
+			MudFlungLitresTotal += Mud.SolidCm3 / 1000.0f;
+		}
+	}
+	Mud.Clear();
+	DirtMud::Derive(MudTread(), Mud);
 }
 
 bool ADirtWheel::SetTyrePreset(const FString& Name)
@@ -165,6 +270,7 @@ void ADirtWheel::Tick(float DeltaSeconds)
 		Accumulator -= SubstepSeconds;
 		Step(SubstepSeconds);
 	}
+	FlushMud();
 
 	UpdateVisuals(DeltaSeconds);
 
@@ -190,13 +296,15 @@ void ADirtWheel::Tick(float DeltaSeconds)
 			TEXT("Wheel at (%.1f, %.1f) m hdg %.0f: %.1f m/s (%.0f km/h), wheel %.1f m/s, slip %+.1f m/s (i %+.2f), ")
 			TEXT("grip %.2f, traction %.0f N, sink %.1f cm, resist %.0f N, heap %.1f cm carried %.2f plough %.0f N, ")
 			TEXT("pond %.1f cm drag %.0f N lift %.0f N, lateral %.0f N at %.1f deg, dyn %+.1f g, impact %.1f g %.1f cm, patch %.0f mm wide at %+.0f cm, skin %.1f cm, ")
-			TEXT("compaction %.2f, moisture %.2f, %s (air %.2f s, max %.1f cm), odometer %.1f m, roost %.2f L, ploughed %.2f L, shoved %.2f L, %d parcels live"),
+			TEXT("compaction %.2f, moisture %.2f, %s (air %.2f s, max %.1f cm), odometer %.1f m, roost %.2f L, ploughed %.2f L, shoved %.2f L, %d parcels live, ")
+			TEXT("mud %.2f kg (%.0f cm3 solid, knobs %.1f mm proud, I_L %.2f, hold %.1f kPa) picked %.2f L flung %.2f L"),
 			P.X / CmPerM, P.Y / CmPerM, HeadingDeg, VelocityMps.Size(), VelocityMps.Size() * 3.6f,
 			WheelOmega * RadiusM, LastSlipMps, LastSlipRatio, LastFriction, LastTractionN, LastSinkageCm, LastResistanceN,
 			LastHeapCm, LastCarried, LastPloughN,
 			LastPondCm, LastWaterDragN, LastHydroLiftN, LastLateralN, LastSlipAngleDeg, LastDynamicG, LastImpactG, LastImpactCm, LastContactWidthM * 1000.0f, LastContactOffsetM * CmPerM, LastSkinCm,
 			LastCompaction, LastMoisture, bOnGround ? TEXT("on ground") : TEXT("airborne"), AirTimeS, MaxAirCm, OdometerM, RoostLitresTotal,
-			PloughLitresTotal, ShovedLitresTotal, B ? B->GetLiveParcels() : 0);
+			PloughLitresTotal, ShovedLitresTotal, B ? B->GetLiveParcels() : 0,
+			Mud.MassKg, Mud.SolidCm3, Mud.EffectiveKnobHeightM * 1000.0f, Mud.LiquidityIndex, Mud.HoldKPa, MudPickedLitresTotal, MudFlungLitresTotal);
 	}
 }
 
@@ -312,6 +420,22 @@ void ADirtWheel::Step(float Dt)
 {
 	ADirtBox* B = Box.Get();
 	FVector PosM = GetActorLocation() / CmPerM;
+
+	// The world started over: the ledger was emptied, and so is the tyre.
+	if (B && B->GetWorldSerial() != MudWorldSerial)
+	{
+		MudWorldSerial = B->GetWorldSerial();
+		Mud.Clear();
+		MudPickCm3 = 0.0f;
+		MudFlingCm3 = 0.0f;
+		DirtMud::Derive(MudTread(), Mud);
+	}
+	// Mud in the tread rides with the wheel: it weighs on the ground and turns
+	// with the tyre (docs/SoilPhysics.md 6c). Its knobs stand only as proud of
+	// the mud as the mud lets them: the knob depth the dirt sees below.
+	const float MudKg = bPartMud ? Mud.MassKg : 0.0f;
+	const float CarriedKg = MassKg + MudKg;
+	const float KnobCm = (bPartMud && Mud.SolidCm3 > 0.0f) ? Mud.EffectiveKnobHeightM * CmPerM : KnobHeightCm;
 
 	// --- steer: heading turns with speed, like a bike, not on the spot -------------
 	const float Speed = static_cast<float>(FVector2D(VelocityMps).Size());
@@ -574,7 +698,7 @@ void ADirtWheel::Step(float Dt)
 		// it is pressed as part of the rut, not shoved. Only what stands above
 		// that is an obstacle.
 		float StaticSinkM = 0.0f, UnusedL = 0.0f, UnusedB = 0.0f, UnusedR = 0.0f;
-		SoilResponse(Soil, FMath::Clamp(State.G, 0.0f, 1.0f), FMath::Clamp(State.B, 0.0f, 1.0f), MassKg * Gravity, StaticSinkM, UnusedL, UnusedB, UnusedR);
+		SoilResponse(Soil, FMath::Clamp(State.G, 0.0f, 1.0f), FMath::Clamp(State.B, 0.0f, 1.0f), CarriedKg * Gravity, StaticSinkM, UnusedL, UnusedB, UnusedR);
 		if (bPartPlough && ObstacleM > StaticSinkM + 0.005f)
 		{
 			// Climb it or shove it, whichever is cheaper.
@@ -584,7 +708,7 @@ void ADirtWheel::Step(float Dt)
 			const float ShoveN = LastContactWidthM * (0.5f * Soil.UnitWeightKNm3 * 1000.0f * ObstacleM * ObstacleM * Kp
 										   + 2.0f * CohesionHeapKPa * 1000.0f * ObstacleM * FMath::Sqrt(Kp));
 			const float Theta = FMath::Acos(FMath::Clamp(1.0f - ObstacleM / RadiusM, 0.0f, 1.0f));
-			const float ClimbN = MassKg * Gravity * FMath::Tan(FMath::Min(Theta, 1.4f));
+			const float ClimbN = CarriedKg * Gravity * FMath::Tan(FMath::Min(Theta, 1.4f));
 			Carried = FMath::Clamp(ShoveN / FMath::Max(ClimbN, 1.0f), 0.0f, 1.0f);
 		}
 
@@ -658,7 +782,7 @@ void ADirtWheel::Step(float Dt)
 	const float SkinC = FMath::Clamp(State.G, 0.0f, 1.0f);
 	const float SkinM = FMath::Clamp(State.B, 0.0f, 1.0f);
 	const bool bSkin = SkinCm > 1e-4f;
-	const float KnobShare = bSkin ? FMath::Clamp(SkinCm / FMath::Max(KnobHeightCm, 0.1f), 0.0f, 1.0f) : 1.0f;
+	const float KnobShare = bSkin ? FMath::Clamp(SkinCm / FMath::Max(KnobCm, 0.1f), 0.0f, 1.0f) : 1.0f;
 	const float SinkShare = bSkin ? FMath::Clamp(SkinCm / FMath::Max(LastSinkageCm, 2.0f), 0.0f, 1.0f) : 1.0f;
 	const float Compaction = FMath::Lerp(bSkin ? BaseC : SkinC, SkinC, KnobShare);
 	const float Moisture = FMath::Max(FMath::Lerp(bSkin ? BaseM : SkinM, SkinM, KnobShare), FMath::Clamp(PondCm / 1.0f, 0.0f, 1.0f));
@@ -672,7 +796,7 @@ void ADirtWheel::Step(float Dt)
 	// --- wheel spin from the engine and brake --------------------------------------
 	// Most of a wheel's mass is tyre, tube and rim, out at the radius: a ring
 	// more than a disc.
-	const float Inertia = 0.8f * WheelMassKg * RadiusM * RadiusM;
+	const float Inertia = 0.8f * WheelMassKg * RadiusM * RadiusM + MudKg * Mud.RadiusM * Mud.RadiusM;
 
 	// Torque falls off toward the top of the gearing, so a free-spinning tyre
 	// settles at MaxWheelSpeed instead of climbing forever.
@@ -728,10 +852,10 @@ void ADirtWheel::Step(float Dt)
 		if (Vn < 0.0f && Bottom <= GroundM)
 		{
 			VelocityMps -= Vn * Normal;
-			const float StaticN = MassKg * Gravity * FMath::Max(Normal.Z, 0.3f);
-			DynamicN = FMath::Clamp(MassKg * (-Vn) / Dt - StaticN, 0.0f, MaxDynamicLoadG * MassKg * Gravity);
+			const float StaticN = CarriedKg * Gravity * FMath::Max(Normal.Z, 0.3f);
+			DynamicN = FMath::Clamp(CarriedKg * (-Vn) / Dt - StaticN, 0.0f, MaxDynamicLoadG * CarriedKg * Gravity);
 		}
-		LastDynamicG = DynamicN / (MassKg * Gravity);
+		LastDynamicG = DynamicN / (CarriedKg * Gravity);
 
 		// Directions in the ground plane.
 		const FVector FwdGround = (Forward - FVector::DotProduct(Forward, Normal) * Normal).GetSafeNormal();
@@ -751,14 +875,14 @@ void ADirtWheel::Step(float Dt)
 		float WaterDragN = 0.0f;
 		if (PondM > 0.0f)
 		{
-			const float Flooded = FMath::Clamp((PondCm - KnobHeightCm) / FMath::Max(KnobHeightCm, 0.1f), 0.0f, 1.0f);
-			const float StaticDefl = TyreDeflectionM(MassKg * Gravity);
+			const float Flooded = FMath::Clamp((PondCm - KnobCm) / FMath::Max(KnobHeightCm, 0.1f), 0.0f, 1.0f);
+			const float StaticDefl = TyreDeflectionM(CarriedKg * Gravity);
 			const float PatchM2 = ContactWidthM(0.0f, StaticDefl) * FMath::Max(2.0f * FMath::Sqrt(2.0f * RadiusM * StaticDefl), 0.03f);
 			HydroLiftN = 0.5f * RhoWater * GroundSpeed * GroundSpeed * PatchM2 * HydroLiftCoeff * Flooded;
 			const float FrontalM2 = SectionWidthM * FMath::Min(PondM, 2.0f * RadiusM);
 			WaterDragN = 0.5f * RhoWater * WaterDragCoeff * FrontalM2 * GroundSpeed * GroundSpeed;
 		}
-		const float FullLoad = MassKg * Gravity * FMath::Max(Normal.Z, 0.3f) + DynamicN;
+		const float FullLoad = CarriedKg * Gravity * FMath::Max(Normal.Z, 0.3f) + DynamicN;
 		HydroLiftN = FMath::Min(HydroLiftN, FullLoad);
 		const float Load = FullLoad - HydroLiftN;
 		const float Floating = HydroLiftN / FullLoad;      // share of the tyre that is on water, not soil
@@ -768,8 +892,8 @@ void ADirtWheel::Step(float Dt)
 		{
 			// Opposes the motion through the water; can stop the tyre, never reverse it.
 			const FVector DirGround = (FwdGround * VForward + Lateral * VLateral) / GroundSpeed;
-			const float DragImpulse = FMath::Min(WaterDragN * Dt, GroundSpeed * MassKg);
-			VelocityMps -= DirGround * (DragImpulse / MassKg);
+			const float DragImpulse = FMath::Min(WaterDragN * Dt, GroundSpeed * CarriedKg);
+			VelocityMps -= DirGround * (DragImpulse / CarriedKg);
 		}
 
 		// --- a landing: Proctor's hammer ---------------------------------------------------
@@ -785,7 +909,7 @@ void ADirtWheel::Step(float Dt)
 			SinceImpactS = 0.0f;
 			float PeakN = 0.0f, PunchM = 0.0f, TyreM = 0.0f;
 			ImpactResponse(Soil, BearingC, BearingM, FallSpeedMps, PeakN, PunchM, TyreM);
-			const float ImpactG = PeakN / (MassKg * Gravity);
+			const float ImpactG = PeakN / (CarriedKg * Gravity);
 			LastImpactG = ImpactG;
 			LastImpactCm = PunchM * CmPerM;
 
@@ -864,7 +988,7 @@ void ADirtWheel::Step(float Dt)
 		// the slip within the step (wheel spin and vehicle mass together) caps
 		// the force. Without this cap the wheel speed chattered about zero at
 		// low throttle and the tyre never got going.
-		const float EffMass = 1.0f / (1.0f / MassKg + RadiusM * RadiusM / Inertia);
+		const float EffMass = 1.0f / (1.0f / CarriedKg + RadiusM * RadiusM / Inertia);
 		const float StopN = EffMass * FMath::Abs(SlipMps) / Dt;
 		const float TractionN = FMath::Sign(SlipRatio) * FMath::Min(MaxTractionN * Build, StopN);
 
@@ -886,9 +1010,9 @@ void ADirtWheel::Step(float Dt)
 		}
 		LastPloughN = PloughN;
 		// It can slow the tyre to a stop against the pile, never push it back.
-		const float PloughImpulse = FMath::Min(PloughN * Dt, FMath::Abs(VForward) * MassKg);
+		const float PloughImpulse = FMath::Min(PloughN * Dt, FMath::Abs(VForward) * CarriedKg);
 
-		VelocityMps += FwdGround * ((TractionN + RollingN) / MassKg) * Dt - FwdGround * FMath::Sign(VForward) * (PloughImpulse / MassKg);
+		VelocityMps += FwdGround * ((TractionN + RollingN) / CarriedKg) * Dt - FwdGround * FMath::Sign(VForward) * (PloughImpulse / CarriedKg);
 		WheelOmega += (ApplyBrake(AxleTorque - TractionN * RadiusM) / Inertia) * Dt;
 
 		LastTractionN = TractionN;
@@ -905,8 +1029,8 @@ void ADirtWheel::Step(float Dt)
 		const float BuildY = (Ay > 1e-4f) ? 1.0f - (1.0f - FMath::Exp(-Ay)) / Ay : 0.0f;
 		const float LateralMaxN = FMath::Sqrt(FMath::Max(MaxTractionN * MaxTractionN - TractionN * TractionN, 0.0f));
 		const float LateralN = -FMath::Sign(VLateral) * LateralMaxN * BuildY;
-		const float LateralImpulse = FMath::Clamp(LateralN * Dt, -FMath::Abs(VLateral) * MassKg, FMath::Abs(VLateral) * MassKg);
-		VelocityMps += Lateral * (LateralImpulse / MassKg);
+		const float LateralImpulse = FMath::Clamp(LateralN * Dt, -FMath::Abs(VLateral) * CarriedKg, FMath::Abs(VLateral) * CarriedKg);
+		VelocityMps += Lateral * (LateralImpulse / CarriedKg);
 		LastLateralN = LateralImpulse / Dt;
 		LastSlipAngleDeg = FMath::RadiansToDegrees(FMath::Atan(TanAlpha));
 
@@ -937,7 +1061,7 @@ void ADirtWheel::Step(float Dt)
 		if (SlideM != 0.0f && LateralMaxN > 1.0f)
 		{
 			const float SlidingShare = FMath::Clamp(FMath::Abs(LateralImpulse / Dt) / LateralMaxN, 0.0f, 1.0f);
-			const float ShearDepthCm = FMath::Min(KnobHeightCm, SinkageM * CmPerM * (1.0f + SlipSinkage * FMath::Abs(SlipRatio)));
+			const float ShearDepthCm = FMath::Min(KnobCm, SinkageM * CmPerM * (1.0f + SlipSinkage * FMath::Abs(SlipRatio)));
 			StrokeShoveCm3 += ShearDepthCm * ContactLengthM * CmPerM * SlideM * CmPerM * SlidingShare * (1.0f - Floating);
 		}
 		StrokeSideSlipM += SlideM;
@@ -955,7 +1079,7 @@ void ADirtWheel::Step(float Dt)
 			// that presses and packs. Read at the instant, a hop's landing pressed
 			// the rut many times too deep and the tyre stalled in its own trench.
 			const float MeanLoad = (StrokeLoadTimeS > 0.0f) ? StrokeLoadNs / StrokeLoadTimeS : Load;
-			const float LoadFactor = MeanLoad / (MassKg * Gravity);
+			const float LoadFactor = MeanLoad / (CarriedKg * Gravity);
 
 			// Rolling presses the Bekker sinkage as a rut and packs the line at
 			// the Proctor rate. Strokes are spaced along the ground, so a cell
@@ -1148,6 +1272,63 @@ void ADirtWheel::Step(float Dt)
 	{
 		// In the air the wheel just spins up or down.
 		WheelOmega += (ApplyBrake(AxleTorque) / Inertia) * Dt;
+	}
+
+	// --- mud on the tyre (docs/SoilPhysics.md 6c, DirtMud.h) ------------------------
+	// The tread presses wet soil into its voids and keeps it where the soil is
+	// weaker than its grip on the rubber; the spin flings off what the grip
+	// cannot hold; the open air dries it. The requests go out once a frame.
+	if (bPartMud && B && TyreSlot >= 0)
+	{
+		// The knobs fill as the patch arrives, from ground the tyre has not yet
+		// pressed: read just ahead of the patch's leading edge, the way the soil
+		// is before this pass packs it (packing here keeps the saturation and
+		// shrinks the pores, so packed ground reads as drier mud than the knobs
+		// met). A wheel spinning on the spot churns the ground under it.
+		float MudC = Compaction, MudM = Moisture;
+		const float AlongMps = FVector::DotProduct(VelocityMps, Forward);
+		if (bOnGround && FMath::Abs(AlongMps) > 0.3f)
+		{
+			const float LeadCm = 0.5f * ContactPatchLength(Soil, Compaction, Moisture, CarriedKg * Gravity) * CmPerM + 2.0f * B->GetTexelSizeCm();
+			const FVector2D AheadCm = ContactXYCm + FVector2D(Forward.X, Forward.Y) * (FMath::Sign(AlongMps) * LeadCm);
+			float AheadH = 0.0f, AheadPond = 0.0f, AheadSkin = 0.0f, AheadBaseC = 0.0f, AheadBaseM = 0.0f;
+			FVector AheadN;
+			FLinearColor AheadState;
+			if (B->SampleHeightWindow(WindowId, AheadCm, AheadH, AheadN, &AheadState, &AheadPond, &AheadSkin, &AheadBaseC, &AheadBaseM))
+			{
+				const bool bAheadSkin = AheadSkin > 1e-4f;
+				const float Share = bAheadSkin ? FMath::Clamp(AheadSkin / FMath::Max(KnobCm, 0.1f), 0.0f, 1.0f) : 1.0f;
+				const float SC = FMath::Clamp(AheadState.G, 0.0f, 1.0f);
+				const float SM = FMath::Clamp(AheadState.B, 0.0f, 1.0f);
+				MudC = FMath::Lerp(bAheadSkin ? AheadBaseC : SC, SC, Share);
+				MudM = FMath::Max(FMath::Lerp(bAheadSkin ? AheadBaseM : SM, SM, Share), FMath::Clamp(AheadPond / 1.0f, 0.0f, 1.0f));
+			}
+		}
+		DirtMud::FContact C;
+		C.bOnGround = bOnGround;
+		C.ContactWidthM = LastContactWidthM;
+		C.SinkageM = LastSinkageCm / CmPerM;
+		C.Soil = DirtMudSoil(Soil);
+		C.Saturation = MudM;
+		C.Porosity = 1.0f - DirtSolidFraction(MudC, Soil);
+		// An open wet surface loses water as fast as a puddle does (the water
+		// pass's pond evaporation), at this soil's drying rate.
+		const float DryingCmPerSec = B->Settings.EvapPerSec * B->Settings.EvapMultiplier * B->Settings.WetDepthCm * 0.45f * Soil.DryingMultiplier;
+		DirtMud::FStepResult MudOut;
+		DirtMud::Step(MudTread(), C, WheelOmega, Dt, DryingCmPerSec, Mud, MudOut);
+		if (MudOut.PickUpSolidCm3 > 0.0f)
+		{
+			MudPickCm3 += MudOut.PickUpSolidCm3;
+			MudPickAtCm = ContactXYCm;
+			MudPickRadiusCm = FMath::Max(LastContactWidthM * 0.5f * CmPerM * 1.1f, B->GetTexelSizeCm());
+			MudPickLayerCm = State.R;
+		}
+		if (MudOut.FlingSolidCm3 > 0.0f)
+		{
+			MudFlingCm3 += MudOut.FlingSolidCm3;
+			MudFlingSaturation = MudOut.FlingSaturation;
+			MudClodDiameterM = MudOut.ClodDiameterM;
+		}
 	}
 
 	// Engine braking / bearing drag so a free wheel eventually stops.

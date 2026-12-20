@@ -86,6 +86,7 @@ public:
 		SHADER_PARAMETER_TEXTURE(Texture2D<float4>, DirtInitialState)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DirtStateOut)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DirtPondOut)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DirtLeakOut)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters,
@@ -264,6 +265,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, DirtPondIn)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DirtPondOut)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DirtStateOut)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DirtLeakOut)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters,
@@ -271,6 +273,7 @@ public:
 	{
 		FDirtPassCS::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.SetDefine(TEXT("DIRT_WATER_PASS"), 1);
+		DIRT_ALLOW_TYPED_UAV_LOADS();      // the leak ledger is read and written
 	}
 };
 
@@ -426,6 +429,34 @@ public:
 };
 
 IMPLEMENT_GLOBAL_SHADER(FDirtParcelFlushCS, "/DaDirt/Private/DirtParcels.usf", "MainParcelFlushCS", SF_Compute);
+
+// ---------------------------------------------------------------------------
+// Mud on the tyres: the ledger (DirtTyreMud.usf)
+// ---------------------------------------------------------------------------
+
+class FDirtTyreMudCS : public FDirtPassCS
+{
+public:
+	DECLARE_GLOBAL_SHADER(FDirtTyreMudCS);
+	SHADER_USE_PARAMETER_STRUCT(FDirtTyreMudCS, FDirtPassCS);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(int32, DirtTyreOpCount)
+		SHADER_PARAMETER(int32, DirtTyreClearAll)
+		SHADER_PARAMETER_ARRAY(FVector4f, DirtTyreOpA, [DirtSim::MaxTyreOpsPerStep])
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, DirtTyreMud)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, DirtScoopShortfall)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters,
+											 FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FDirtPassCS::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		DIRT_ALLOW_TYPED_UAV_LOADS();      // the ledger is read and written
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FDirtTyreMudCS, "/DaDirt/Private/DirtTyreMud.usf", "MainTyreMudCS", SF_Compute);
 
 // ---------------------------------------------------------------------------
 // Parcel resources
@@ -685,6 +716,7 @@ void DirtSim::Execute_RenderThread(FRHICommandListImmediate& RHICmdList, const F
 	FRDGTextureRef DisplayTex = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Frame.Display, TEXT("DirtDisplay")));
 	FRDGTextureRef NormalTex = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Frame.NormalOut, TEXT("DirtNormal")));
 	FRDGTextureRef DebugTex = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Frame.DebugOut, TEXT("DirtDebug")));
+	FRDGTextureRef LeakTex = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Frame.LeakOut, TEXT("DirtLeak")));
 
 	const FIntVector GroupCount = FComputeShaderUtils::GetGroupCount(
 		FIntPoint(Frame.Resolution.X, Frame.Resolution.Y), GDirtThreadGroupSize);
@@ -702,9 +734,10 @@ void DirtSim::Execute_RenderThread(FRHICommandListImmediate& RHICmdList, const F
 	const auto FlipPond = [&PondCur, &PondOther]() { Swap(PondCur, PondOther); };
 
 	// Per-step scoop shortfalls, written by the brush passes and read by the
-	// parcel spawn passes of the same step.
+	// parcel spawn passes of the same step. After the strokes' slots come the
+	// tyre draws' (written by the tyre mud pass).
 	FRDGBufferRef Shortfall = GraphBuilder.CreateBuffer(
-		FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), DirtSim::MaxStrokesPerStep), TEXT("DirtScoopShortfall"));
+		FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), DirtSim::ShortfallSlots), TEXT("DirtScoopShortfall"));
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Shortfall), 0u);
 
 	// The dirt pool's resources are bound whenever the pool exists, because the
@@ -811,6 +844,7 @@ void DirtSim::Execute_RenderThread(FRHICommandListImmediate& RHICmdList, const F
 		Params->DirtInitialState = Frame.InitialState;
 		Params->DirtStateOut = GraphBuilder.CreateUAV(Other);
 		Params->DirtPondOut = GraphBuilder.CreateUAV(PondOther);
+		Params->DirtLeakOut = GraphBuilder.CreateUAV(LeakTex);
 
 		TShaderMapRef<FDirtInitCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DirtInit"), Shader, Params, GroupCount);
@@ -862,6 +896,30 @@ void DirtSim::Execute_RenderThread(FRHICommandListImmediate& RHICmdList, const F
 	};
 	AddBrushBatches(Frame.Strokes, TEXT("DirtBrushTake"));
 	AddBrushBatches(Frame.GivingStrokes, TEXT("DirtBrushGive"));
+
+	// --- mud on the tyres: credits from this step's scoops, draws for its clods ---
+	// After the brush (a credit needs its scoop's shortfall), before the parcel
+	// spawns (a draw's clods read the draw's shortfall). A fresh world empties it.
+	if (Frame.TyreMud && (Frame.TyreOps.Num() > 0 || Frame.bReinitialise))
+	{
+		FRDGTextureRef TyreTex = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Frame.TyreMud, TEXT("DirtTyreMud")));
+		FDirtTyreMudCS::FParameters* Params = GraphBuilder.AllocParameters<FDirtTyreMudCS::FParameters>();
+		const int32 Count = FMath::Min(Frame.TyreOps.Num(), DirtSim::MaxTyreOpsPerStep);
+		Params->DirtTyreOpCount = Count;
+		Params->DirtTyreClearAll = Frame.bReinitialise ? 1 : 0;
+		for (int32 K = 0; K < DirtSim::MaxTyreOpsPerStep; ++K)
+		{
+			const FDirtTyreOp* Op = (K < Count) ? &Frame.TyreOps[K] : nullptr;
+			Params->DirtTyreOpA[K] = Op
+				? FVector4f(static_cast<float>(Op->Slot), static_cast<float>(Op->Kind), Op->VolumeCm3, static_cast<float>(Op->Link))
+				: FVector4f(-1.0f, 0.0f, 0.0f, -1.0f);
+		}
+		Params->DirtTyreMud = GraphBuilder.CreateUAV(TyreTex);
+		Params->DirtScoopShortfall = GraphBuilder.CreateUAV(Shortfall);
+
+		TShaderMapRef<FDirtTyreMudCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DirtTyreMud"), Shader, Params, FIntVector(1, 1, 1));
+	}
 
 	// --- slump iterations --------------------------------------------------
 	if (bPool)
@@ -923,6 +981,7 @@ void DirtSim::Execute_RenderThread(FRHICommandListImmediate& RHICmdList, const F
 		Params->DirtPondIn = PondCur;
 		Params->DirtPondOut = GraphBuilder.CreateUAV(PondOther);
 		Params->DirtStateOut = GraphBuilder.CreateUAV(Other);
+		Params->DirtLeakOut = GraphBuilder.CreateUAV(LeakTex);
 
 		TShaderMapRef<FDirtWaterCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DirtWater"), Shader, Params, GroupCount);

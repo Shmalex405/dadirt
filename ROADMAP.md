@@ -247,16 +247,21 @@ cannot read structured buffers and Niagara cannot be authored from text):
 - [x] Corners build the track: Janosi lateral grip on the slip angle in a friction
       circle with the drive, the sheared layer put down as the outer shoulder,
       `DaDirt.Orbit`, `DaDirt.Lap`, `Tools/DirtboxCorner.txt` (docs/SoilPhysics.md 6 and 9n)
-- [ ] **Known fault:** under a flood (`Tools/DirtboxWater.txt`, 8 s of 60 mm/min over
-      the whole box, 110 m3 ponded, 11 m3 of dirt in suspension) the audit dips by
-      up to 0.8 L while the sediment settles and returns to zero once it has;
-      the same on the commit before the skin, so it is the erosion pass's
-      settling bookkeeping, not the skin. Find where settling dirt is out of the
-      count for a step.
-- [ ] **Known fault:** with the test wheel on the track and the window following it,
-      the audit moves by about ±100 cm³ at each window slide (wheel-less slides and
-      the same wheel on the testbed audit at zero). Find what a stroke, crater or
-      parcel does at a slide on the tiled track before quoting track-lap numbers.
+- [x] ~~Known fault: under a flood the audit lost dirt while the sediment
+      settled.~~ Fixed: the suspended sediment is an integer count, the transfer
+      is the same integer at both ends, and the layer hand-off is compensated.
+      The storm that lost 3.4 L in 80 s reads −0.16 cm³ (docs/SoilPhysics.md 9p)
+- [x] ~~Known fault: with the wheel on the track the audit moved ±100 cm³ at
+      each window slide.~~ Fixed: the window's size went through float metres
+      (51.2 m = 5119.9995 cm); it stays in centimetres now. The laps read
+      −0.05 cm³ (`Tools/DirtboxTrackSlide.txt`, 9p). On the way: parcels over a
+      leaving tile were landed a tile away (8 L moved, books balanced); fixed
+- [x] Mud on the tyre: wet soil packs between the knobs where it is weaker than
+      its grip on the rubber (Atterberg limits, liquidity index, measured
+      rubber adhesion), rides round as mass and inertia, clogs the knobs, dries,
+      and is flung off as clods when the spin beats its hold. A GPU ledger keeps
+      it in the audit ("on the tyres"). Plain C++ (`DirtMud.h`) so the bike's
+      wheel uses the same model. `Tools/DirtboxMud.txt` (docs/SoilPhysics.md 6c, 9q, 2026-12-20)
 - [x] A pile is not a ramp: the tyre climbs or shoves what stands in front of
       it, whichever costs less (bulldozing, docs/SoilPhysics.md 6 and 9i)
 - [x] The tyre has its own contact patch (deflection), the rut is pressed at
@@ -295,6 +300,14 @@ cannot read structured buffers and Niagara cannot be authored from text):
       sheared dirt, measured lap by lap on the pad, the testbed berm and the
       track's tightest corner (`Tools/DirtboxCorner.txt`, docs/SoilPhysics.md 9n)
 - [ ] Keyboard control for Alex (WASD), and a tyre mesh that is not a cylinder
+- [ ] Wheel corrections from the bike's component build (docs/bike/Wheel.md,
+      2026-12-20): spin inertia 0.49 m R^2 (0.706 kg m^2 for the 12.39 kg rear)
+      where the test wheel uses 0.8; the front's rim-strike limit from its 21 in
+      rim (about 46 mm, not 73.6); and a rolling radius of R - deflection/3.
+      Each moves every wheel number, so it is one change with the whole wheel
+      suite re-run and the quoted numbers updated. (Pressure settled
+      2026-12-20, Alex via the bike session: the test wheel stays at the 83 kPa
+      racers run, the bike's wheel uses the 2027 manual's 100 kPa.)
 
 **Phase 1 exit bar:** dig a hole and the dirt piles beside it; piles slump at a
 believable angle; the wheel roosts, ruts in, and packs a racing line; nothing in
@@ -310,7 +323,32 @@ Phase 1 wheel work, rider lean, whips/scrubs eventually.
 Scale the dirt system from sandbox patch to a full track: jumps, rhythm sections,
 ruts that develop over laps, terrain streaming/budgets.
 
-## Phase 4 — Game wrapper *(later)*
+## Phase 4 — Game wrapper *(career mode started early, 2026-12-20)*
 
-Modes, AI riders or multiplayer, progression, audio, UI. Deliberately undefined
-until the riding feels right.
+Modes, AI riders or multiplayer, progression, audio, UI. The riding still
+comes first; the career was started early because none of it depends on the
+riding: it is real data, a calendar and decisions. `docs/CareerMode.md`.
+
+### Career mode — "the purest career mode we can build"
+Real riders on their real teams, the real calendar and rules, signing with
+real factory teams, choosing sponsors, wearing the real gear on sale today.
+US first (Supercross, Pro Motocross, SMX), MXGP later. Starts as an amateur;
+Loretta's is where teams decide who they want.
+- [x] Season pack format with a source on every record (`docs/career/DataPacks.md`)
+      and the real 2027 US pack: 77 riders, 18 teams, 31 rounds, 32 venues,
+      143 gear items, the amateur road to Loretta's (`Data/Career/Packs/us-2027`)
+- [x] Career engine, plain C++ outside the game modules (`Source/CareerLab/Career`):
+      amateur qualifiers to Loretta's, scouting interest and notes, offers in
+      the real signing windows, turning pro at 18 with a licence route, pro
+      rounds by each series' real format, team-locked sponsor categories, gear
+      deals, money, injuries, seasons rolling over. `career.py selftest` passes
+- [x] Menus: launch screen, rider creator (identity, region, class, bike,
+      graphics, number plate, starting gear, realism), career hub with 12 tabs,
+      settings (`UI/Menu`, run with `Tools/CareerBench/serve.py`)
+- [ ] Into the game: `DaDirt.Career` console command, the menu in a web-browser
+      widget, Unreal saves
+- [ ] The player's races ridden on the dirt instead of simulated (needs Phase 2)
+- [ ] Venues built from real ground and real soil by moving dirt (Phase 3)
+- [ ] The paddock: AI silly season, negotiation, career numbers, training, media
+- [ ] MXGP pack; fit the simulator's model numbers to 2026 lap charts
+- [ ] Licensing: the pack is reference data, not cleared to ship (Alex's call)

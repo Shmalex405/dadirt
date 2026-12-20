@@ -1,0 +1,39 @@
+# The wheel on the real track with the window following it (docs/SoilPhysics.md 9p).
+# This was the "+-100 cm3 at every slide" fault: the region size went through float
+# metres and back (51.2 m = 5119.9995 cm), so every cubic metre in the window audited
+# at a different texel area. The wheel's marks are switched on a part at a time, so a
+# leak that comes back has an address: rut and pack, then roost with parcels off
+# (thrown dirt lands where it was scooped), then roost with parcels, then everything.
+# Every audit must read under a cm3.
+wait 2 startup
+DaDirt.Mode track
+wait 3
+DaDirt.Focus 148 -53
+wait 2
+DaDirt.Audit
+DaDirt.WheelParts 1 1 0 0 0 0
+DaDirt.Lap 0.35 162 -43
+DaDirt.Focus follow
+wait 0.5
+DaDirt.Audit
+wait 25 A_rutpack
+DaDirt.Audit
+wait 10 A_rutpack_more
+DaDirt.Audit
+DaDirt.Parcels 0
+DaDirt.WheelParts 1 1 1 0 0 0
+wait 0.5
+DaDirt.Audit
+wait 25 B_roost_noparcels
+DaDirt.Audit
+DaDirt.Parcels 1
+wait 0.5
+DaDirt.Audit
+wait 25 C_roost_parcels
+DaDirt.Audit
+DaDirt.WheelParts 1 1 1 1 1 1
+wait 0.5
+DaDirt.Audit
+wait 25 D_all
+DaDirt.Audit
+quit
