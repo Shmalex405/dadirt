@@ -1,0 +1,16 @@
+# Every bike component bench that is built into the game, run inside the game
+# build (Unreal's compiler and flags), so the numbers can be compared with
+# Tools/BikeBench/bench.py outside the editor. They must agree check for check.
+#
+# Launch like DirtboxChecklist.txt, with -DirtScript=Tools/BikeBenches.txt
+# and read the LogBike lines out of the log.
+
+wait 2 startup
+DaDirt.Bench list
+DaDirt.Bench common
+DaDirt.Bench geometry linkage sag antisquat mass
+DaDirt.Bench suspoil shimstack forkspring forkdyno airspring shockspring shockdyno cavitation damperheat
+DaDirt.Bench spokes tyre wheelmass brakes brakeheat
+DaDirt.Bench riderbody ridermb riderstatic riderair ridershaker
+wait 1
+quit

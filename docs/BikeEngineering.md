@@ -12,6 +12,25 @@ was written before the dirt was built: the real physics first, real numbers
 with sources, then what the simulator does with them and how each piece gets
 measured before it is called done.
 
+> **Status, 2026-12-20 — the build has started, and two things below are superseded.**
+> 1. **The reference machine is now a 2027 Yamaha YZ250F**, not the KTM 450 in
+>    section 1 (Alex: "start with a 250CC first", 2027 specs from the manuals).
+>    Every number comes from `docs/bike/Reference250.md`, checked against Yamaha's
+>    2027 Owner's Service Manual with page citations. The 450 table below is kept
+>    for the physics discussion only; do not build from it.
+> 2. **Engine internals are in scope** (section 7 said otherwise): Alex asked for
+>    the engine built "with as real of components as we can build". The engine is
+>    a crank-angle-resolved cycle model, not a torque map.
+>
+> The parts are built component by component as an engine-free C++ library with
+> a bench per part; rules and layout in `docs/bike/README.md`, physics and
+> measured numbers in `docs/bike/Engine.md`, `Suspension.md`, `Chassis.md`,
+> `Wheel.md` (and `Rider.md`, built by a parallel session). Integration is RK4
+> at 960 Hz in one multibody for bike and rider (README rule 8). Done so far: the
+> component models of B1 (tyre structure, wheel), B2's units (fork, shock,
+> linkage, sag), B4 (drivetrain, brakes) and the chassis geometry of B3; not yet
+> the multibody that joins them, nor the bike on the dirt.
+
 The rule carries over unchanged: **no magic numbers.** A part's behaviour comes
 from its geometry, its material and its physics. If a tyre grips more, it is
 because its knobs are taller or its pressure is lower, not because a grip
